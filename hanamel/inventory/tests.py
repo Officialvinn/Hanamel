@@ -292,7 +292,8 @@ class MoneyFilterTests(TestCase):
                                 qty=Decimal("1"), rate=Decimal("1250000"))
         sale.recalculate_total()
         r = self.client.get(reverse("dashboard"))
-        self.assertContains(r, "KSh 1,250,000")
+        self.assertContains(r, "<small>KSh</small>1,250,000")       # today's takings
+        self.assertContains(r, "1,250,000</span>")                    # recent sales
 
 
 class BoardFootPricingTests(TestCase):
@@ -613,7 +614,8 @@ class FeatureFlagTests(TestCase):
         import os
         old = os.environ.pop("MPESA_CONSUMER_KEY", None)
         try:
-            html = self.client.get(reverse("dashboard")).content.decode()
+            html = self.client.get(reverse("analytics")).content.decode()
+            self.assertIn(">Monthly books<", html)                       # Reports sub-tabs render
             self.assertNotIn(">M-Pesa<", html)
         finally:
             if old is not None:
@@ -623,7 +625,8 @@ class FeatureFlagTests(TestCase):
         import os
         os.environ["MPESA_CONSUMER_KEY"] = "test-key"
         try:
-            html = self.client.get(reverse("dashboard")).content.decode()
+            # M-Pesa lives under Reports now
+            html = self.client.get(reverse("analytics")).content.decode()
             self.assertIn(">M-Pesa<", html)
         finally:
             os.environ.pop("MPESA_CONSUMER_KEY", None)
@@ -885,3 +888,840 @@ class DoorPhotoTests(TestCase):
         self.client.post(reverse("door_edit", args=[d.pk]), {**edit, "remove_photo": "on"})
         d.refresh_from_db()
         self.assertFalse(d.photo)
+
+
+# --- Analytics ------------------------------------------------------------------
+
+from datetime import date, datetime, timedelta  # noqa: E402
+
+from django.utils import timezone  # noqa: E402
+
+from . import analytics  # noqa: E402
+from .models import Payment, RecutLoss, StockMovement  # noqa: E402
+
+TODAY = date(2026, 10, 14)
+
+
+def at(d, hour=12):
+    """Aware local datetime at midday on date d (clear of any midnight edge)."""
+    return timezone.make_aware(datetime(d.year, d.month, d.day, hour))
+
+
+class AnalyticsFixtures:
+    """Small builders so each test states only the numbers it cares about."""
+    n = 0
+
+    def product(self, name="Cypress", w=6, t=2, l=9, stock=50, **kw):
+        return Product.objects.create(
+            type=Product.TIMBER, name=name, species=name, width=Decimal(w),
+            thickness=Decimal(t), length=Decimal(l), rate_per_board_foot=Decimal("100"),
+            stock_qty=Decimal(stock), **kw)
+
+    def sale(self, d, total=None, lines=(), customer=""):
+        """lines: (product_or_None, qty, amount). Movements are logged for
+        product lines, as the sale form does."""
+        AnalyticsFixtures.n += 1
+        s = Sale.objects.create(number=f"T-{AnalyticsFixtures.n}", date=at(d), customer_name=customer)
+        for product, qty, amount in lines:
+            SaleItem.objects.create(sale=s, product=product, qty=Decimal(qty),
+                                    rate=Decimal(amount) / Decimal(qty),
+                                    custom_description="" if product else "custom cut")
+            if product:
+                StockMovement.objects.create(product=product, delta=-Decimal(qty),
+                                             resulting_qty=product.stock_qty,
+                                             reason=StockMovement.SALE, sale=s)
+        if total is not None:
+            s.total = Decimal(total)
+            s.save(update_fields=["total"])
+        else:
+            s.recalculate_total()
+        return s
+
+
+class RevenueAnalyticsTests(AnalyticsFixtures, TestCase):
+    def test_current_vs_previous_period_and_change(self):
+        start, end = date(2026, 9, 1), date(2026, 9, 30)          # 30 days
+        self.sale(date(2026, 9, 1), total=1000)                   # first day counts
+        self.sale(date(2026, 9, 30), total=2000)                  # last day counts
+        self.sale(date(2026, 8, 2), total=2000)                   # previous: 2 Aug – 31 Aug
+        self.sale(date(2026, 8, 1), total=9999)                   # just outside both
+        self.sale(date(2026, 10, 1), total=9999)                  # after the range
+        r = analytics.revenue(start, end)
+        self.assertEqual(r["current"], Decimal("3000"))
+        self.assertEqual(r["current_count"], 2)
+        self.assertEqual(r["previous"], Decimal("2000"))
+        self.assertEqual((r["previous_start"], r["previous_end"]), (date(2026, 8, 2), date(2026, 8, 31)))
+        self.assertEqual(r["change_pct"], Decimal("50.0"))
+
+    def test_drop_and_no_previous_sales(self):
+        self.sale(date(2026, 9, 10), total=500)
+        self.sale(date(2026, 8, 10), total=1000)
+        r = analytics.revenue(date(2026, 9, 1), date(2026, 9, 30))
+        self.assertEqual(r["change_pct"], Decimal("-50.0"))
+        self.assertEqual(r["change_abs"], Decimal("50.0"))
+        r = analytics.revenue(date(2026, 8, 1), date(2026, 8, 31))
+        self.assertIsNone(r["change_pct"])                        # nothing in July
+
+    def test_month_and_week_series_fill_gaps(self):
+        self.sale(date(2026, 7, 15), total=100)
+        self.sale(date(2026, 9, 2), total=300)                    # Wednesday
+        self.sale(date(2026, 9, 6), total=200)                    # Sunday, same week
+        r = analytics.revenue(date(2026, 7, 1), date(2026, 9, 30))
+        self.assertEqual([(m["period"], m["total"]) for m in r["months"]],
+                         [(date(2026, 7, 1), Decimal("100")), (date(2026, 8, 1), Decimal("0")),
+                          (date(2026, 9, 1), Decimal("500"))])
+        weeks = {w["period"]: w["total"] for w in r["weeks"]}
+        self.assertTrue(all(p.weekday() == 0 for p in weeks))     # weeks start Monday
+        self.assertEqual(weeks[date(2026, 8, 31)], Decimal("500"))
+        self.assertEqual(weeks[date(2026, 8, 10)], Decimal("0"))
+        self.assertEqual(sum(weeks.values()), Decimal("600"))
+
+
+class SlowMoverAnalyticsTests(AnalyticsFixtures, TestCase):
+    def test_slow_movers_buckets_and_order(self):
+        fresh = self.product("Fresh")
+        mid = self.product("Mid")
+        old = self.product("Old")
+        never = self.product("Never")
+        empty = self.product("Empty", stock=0)
+        retired = self.product("Retired", is_active=False)
+        self.sale(TODAY - timedelta(days=10), lines=[(fresh, 1, 100)])
+        self.sale(TODAY - timedelta(days=45), lines=[(mid, 1, 100)])
+        self.sale(TODAY - timedelta(days=100), lines=[(old, 1, 100), (empty, 1, 100)])
+        rows = analytics.slow_movers(TODAY)
+        self.assertEqual([(r["product"], r["bucket"]) for r in rows],
+                         [(never, "Never sold"), (old, "90+ days"), (mid, "30–59 days")])
+        self.assertNotIn(retired, [r["product"] for r in rows])
+        self.assertEqual(rows[1]["idle_days"], 100)
+
+    def test_slow_movers_count_recuts_as_sales(self):
+        src = self.product("Source")
+        s = self.sale(TODAY - timedelta(days=5), lines=[(None, 1, 500)])   # recut line: no product
+        StockMovement.objects.create(product=src, delta=-1, resulting_qty=49,
+                                     reason=StockMovement.SALE, sale=s)
+        self.assertNotIn(src, [r["product"] for r in analytics.slow_movers(TODAY)])
+
+
+class RunwayAnalyticsTests(AnalyticsFixtures, TestCase):
+    def test_days_left_from_last_30_days_pace(self):
+        fast = self.product("Fast", stock=6)
+        slow = self.product("Slow", stock=30)
+        self.sale(TODAY - timedelta(days=2), lines=[(fast, 20, 2000), (slow, 3, 300)])
+        self.sale(TODAY - timedelta(days=29), lines=[(fast, 10, 1000)])       # still in window
+        self.sale(TODAY - timedelta(days=30), lines=[(slow, 50, 5000)])       # day 31: excluded
+        rows = {r["product"]: r for r in analytics.stock_runway(TODAY)}
+        self.assertEqual(rows[fast]["units"], Decimal("30"))
+        self.assertEqual(rows[fast]["per_day"], Decimal("1.00"))
+        self.assertEqual(rows[fast]["days_left"], Decimal("6.0"))
+        self.assertTrue(rows[fast]["low"])
+        self.assertEqual(rows[slow]["units"], Decimal("3"))
+        self.assertEqual(rows[slow]["days_left"], Decimal("300.0"))
+        self.assertFalse(rows[slow]["low"])
+        self.assertEqual(list(rows)[0], fast)                     # best-seller first
+
+    def test_out_of_stock_best_seller_has_zero_days(self):
+        p = self.product("Gone", stock=0)
+        self.sale(TODAY, lines=[(p, 5, 500)])
+        r = analytics.stock_runway(TODAY)[0]
+        self.assertEqual(r["days_left"], Decimal("0.0"))
+        self.assertTrue(r["low"])
+
+
+class RecutAnalyticsTests(AnalyticsFixtures, TestCase):
+    def loss(self, d, src, value, bf="1", qty=1):
+        s = self.sale(d, lines=[(None, 1, 100)])
+        return RecutLoss.objects.create(sale=s, source_product=src, sold_width=4,
+                                        sold_thickness=2, sold_length=9, qty=Decimal(qty),
+                                        board_feet_lost=Decimal(bf), value_lost=Decimal(value))
+
+    def test_monthly_losses_and_top_sources(self):
+        a, b = self.product("A"), self.product("B")
+        self.loss(date(2026, 8, 3), a, 300, bf="3")
+        self.loss(date(2026, 8, 20), a, 200, bf="2", qty=2)
+        self.loss(date(2026, 9, 5), b, 800, bf="8")
+        self.loss(date(2026, 5, 1), b, 9999)                      # outside the range
+        r = analytics.recut_losses(date(2026, 7, 1), date(2026, 9, 30))
+        self.assertEqual([(m["period"], m["value"]) for m in r["months"]],
+                         [(date(2026, 7, 1), Decimal("0")), (date(2026, 8, 1), Decimal("500")),
+                          (date(2026, 9, 1), Decimal("800"))])
+        self.assertEqual([(t["product"], t["value"], t["pieces"]) for t in r["top"]],
+                         [(b, Decimal("800"), Decimal("1")), (a, Decimal("500"), Decimal("3"))])
+        self.assertEqual(r["total"], Decimal("1300"))
+        self.assertEqual(r["total_bf"], Decimal("13"))
+
+    def test_top_sources_limited_to_five(self):
+        for i in range(7):
+            self.loss(date(2026, 9, 1), self.product(f"S{i}"), 100 + i)
+        self.assertEqual(len(analytics.recut_losses(date(2026, 9, 1), date(2026, 9, 30))["top"]), 5)
+
+
+class OutstandingAnalyticsTests(AnalyticsFixtures, TestCase):
+    def owing(self, days_ago, total, paid=0):
+        s = self.sale(TODAY - timedelta(days=days_ago), total=total)
+        if paid:
+            Payment.objects.create(sale=s, amount=Decimal(paid), method=Payment.CASH)
+            Payment.objects.create(sale=s, amount=Decimal("0.00"), method=Payment.MPESA)
+        return s
+
+    def test_balances_grouped_by_age(self):
+        self.owing(0, 1000, paid=400)          # 600, 0–30
+        self.owing(30, 500)                    # 500, 0–30 (boundary)
+        self.owing(31, 700, paid=200)          # 500, 31–60
+        self.owing(61, 300)                    # 300, 61–90
+        self.owing(90, 100)                    # 100, 61–90 (boundary)
+        self.owing(91, 2000, paid=1000)        # 1000, 90+
+        self.owing(10, 800, paid=800)          # paid in full: excluded
+        self.owing(10, 800, paid=900)          # overpaid: excluded
+        r = analytics.outstanding(TODAY)
+        self.assertEqual([(b["label"], b["total"], b["count"]) for b in r["buckets"]],
+                         [("0–30 days", Decimal("1100"), 2), ("31–60 days", Decimal("500"), 1),
+                          ("61–90 days", Decimal("400"), 2), ("90+ days", Decimal("1000"), 1)])
+        self.assertEqual(r["total"], Decimal("3000"))
+        self.assertEqual(r["count"], 6)
+
+    def test_cents_kept_and_float_noise_ignored(self):
+        s = self.owing(5, "4060.00", paid="4059.91")              # 9 cents genuinely owed
+        paid = self.sale(TODAY - timedelta(days=5), total="0.30")  # paid in three parts
+        for part in ("0.10", "0.10", "0.10"):
+            Payment.objects.create(sale=paid, amount=Decimal(part), method=Payment.CASH)
+        r = analytics.outstanding(TODAY)
+        self.assertEqual(r["count"], 1)
+        self.assertEqual(r["buckets"][0]["sales"][0]["sale"], s)
+        self.assertEqual(r["buckets"][0]["sales"][0]["owing"], Decimal("0.09"))
+        self.assertEqual(str(r["total"]), "0.09")
+
+    def test_future_dated_sale_counts_as_new(self):
+        self.owing(-2, 100)
+        self.assertEqual(analytics.outstanding(TODAY)["buckets"][0]["count"], 1)
+
+
+class AnalyticsPageTests(AnalyticsFixtures, TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("yardstaff", password="pw12345!")
+
+    def test_requires_login(self):
+        r = self.client.get(reverse("analytics"))
+        self.assertEqual(r.status_code, 302)
+        self.assertIn(reverse("login"), r["Location"])
+
+    def test_default_range_is_all_time(self):
+        self.client.force_login(self.user)
+        today = timezone.localdate()
+        self.sale(today - timedelta(days=200), total=100)               # the first sale
+        r = self.client.get(reverse("analytics"))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual((r.context["start"], r.context["end"]), (today - timedelta(days=200), today))
+        self.assertTrue(r.context["all_time"])
+        self.assertFalse(r.context["compare"])                          # nothing before all time
+        self.assertFalse(r.context["weekly"])                           # 201 days: monthly
+        self.assertEqual(self.client.get(reverse("analytics"), {"range": "all"}).context["start"],
+                         today - timedelta(days=200))
+        self.assertContains(r, f'href="{reverse("analytics")}"')     # nav link
+        self.assertContains(r, "chart.umd.min.js")
+
+    def test_short_ranges_compare_and_chart_by_week(self):
+        self.client.force_login(self.user)
+        today = timezone.localdate()
+        r = self.client.get(reverse("analytics"), {"start": (today - timedelta(days=29)).isoformat(),
+                                                   "end": today.isoformat()})
+        self.assertTrue(r.context["compare"])
+        self.assertTrue(r.context["weekly"])
+        self.assertFalse(r.context["all_time"])
+
+    def test_custom_and_invalid_ranges(self):
+        self.client.force_login(self.user)
+        r = self.client.get(reverse("analytics"), {"start": "2026-08-01", "end": "2026-08-31"})
+        self.assertEqual((r.context["start"], r.context["end"]), (date(2026, 8, 1), date(2026, 8, 31)))
+        r = self.client.get(reverse("analytics"), {"start": "2026-09-30", "end": "2026-09-01"})
+        self.assertTrue(r.context["all_time"])                          # falls back to all time
+        self.assertContains(r, "start date is after the end date")
+        r = self.client.get(reverse("analytics"), {"start": "not-a-date"})
+        self.assertContains(r, "weren&#x27;t valid")
+
+    def test_query_count_does_not_grow_with_data(self):
+        self.client.force_login(self.user)
+        today = timezone.localdate()
+
+        def load(n):
+            for i in range(n):
+                p = self.product(f"Q{n}-{i}", stock=5)
+                s = self.sale(today - timedelta(days=i % 40), lines=[(p, 1, 100)])
+                RecutLoss.objects.create(sale=s, source_product=p, sold_width=4,
+                                         sold_thickness=2, sold_length=9, qty=1,
+                                         board_feet_lost=1, value_lost=100)
+            from django.db import connection
+            from django.test.utils import CaptureQueriesContext
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client.get(reverse("analytics")).status_code, 200)
+            return len(ctx)
+
+        self.assertEqual(load(3), load(25))
+
+
+# --- Costs and profit ---------------------------------------------------------------
+
+class CostModelTests(TestCase):
+    def test_unit_cost_and_margin(self):
+        t = Product.objects.create(type=Product.TIMBER, name="Cypress", species="Cypress",
+                                   width=Decimal("6"), thickness=Decimal("2"), length=Decimal("9"),
+                                   rate_per_board_foot=Decimal("280"),
+                                   cost_per_board_foot=Decimal("210"))
+        self.assertEqual(t.unit_cost(), Decimal("1890.00"))        # 9 bd ft x 210
+        self.assertEqual(t.margin_pct(), Decimal("25.0"))
+        d = Product.objects.create(type=Product.DOOR, name="Panel door", price=Decimal("35000"),
+                                   cost_price=Decimal("28000"), door_height=2032, door_width=813)
+        self.assertEqual(d.unit_cost(), Decimal("28000"))
+        self.assertEqual(d.margin_pct(), Decimal("20.0"))
+        t.cost_per_board_foot = None
+        self.assertIsNone(t.unit_cost())
+        self.assertIsNone(t.margin_pct())
+
+
+class SaleCostSnapshotTests(TestCase):
+    def setUp(self):
+        User.objects.create_user("yardstaff", password="pw12345!")
+        self.client.login(username="yardstaff", password="pw12345!")
+        self.timber = Product.objects.create(
+            type=Product.TIMBER, name="Mahogany", species="Mahogany",
+            width=Decimal("12"), thickness=Decimal("4"), length=Decimal("9"),
+            rate_per_board_foot=Decimal("290"), cost_per_board_foot=Decimal("200"),
+            stock_qty=Decimal("10"))                                   # 36 bd ft
+
+    def test_catalog_line_freezes_cost(self):
+        self.client.post(reverse("sale_create"), {"product_id": [self.timber.pk], "qty": ["2"]})
+        item = SaleItem.objects.get()
+        self.assertEqual(item.unit_cost, Decimal("7200.00"))
+        self.timber.cost_per_board_foot = Decimal("999")              # later cost change
+        self.timber.save()
+        item.refresh_from_db()
+        self.assertEqual(item.unit_cost, Decimal("7200.00"))          # history unchanged
+
+    def test_recut_costs_the_whole_source_piece(self):
+        self.client.post(reverse("sale_create"), {
+            "recut_source": [self.timber.pk], "recut_width": ["10"], "recut_thick": ["4"],
+            "recut_length": ["9"], "recut_qty": ["1"]})
+        item = SaleItem.objects.get()
+        self.assertEqual(item.source_product, self.timber)
+        self.assertEqual(item.unit_cost, Decimal("7200.00"))          # all 36 bd ft
+
+    def test_custom_cut_costs_by_species_rate(self):
+        self.client.post(reverse("sale_create"), {
+            "cut_species": ["Mahogany"], "cut_width": ["6"], "cut_thick": ["2"],
+            "cut_length": ["9"], "cut_qty": ["1"]})
+        item = SaleItem.objects.get()
+        self.assertEqual(item.unit_cost, Decimal("1800.00"))          # 9 bd ft x 200
+
+    def test_no_cost_recorded_leaves_blank(self):
+        self.timber.cost_per_board_foot = None
+        self.timber.save()
+        self.client.post(reverse("sale_create"), {"product_id": [self.timber.pk], "qty": ["1"]})
+        self.assertIsNone(SaleItem.objects.get().unit_cost)
+
+
+class ProfitAnalyticsTests(AnalyticsFixtures, TestCase):
+    START, END = date(2026, 9, 1), date(2026, 9, 30)
+
+    def line(self, d, product=None, qty=1, amount=0, unit_cost=None, source=None, desc=""):
+        AnalyticsFixtures.n += 1
+        s = Sale.objects.create(number=f"P-{AnalyticsFixtures.n}", date=at(d))
+        item = SaleItem.objects.create(
+            sale=s, product=product, source_product=source, qty=Decimal(qty),
+            rate=Decimal(amount) / Decimal(qty), custom_description=desc,
+            unit_cost=Decimal(unit_cost) if unit_cost is not None else None)
+        s.recalculate_total()
+        return item
+
+    def costed(self, name, cost_bf=None, **kw):
+        p = self.product(name, **kw)        # 6x2x9 = 9 bd ft
+        if cost_bf is not None:
+            p.cost_per_board_foot = Decimal(cost_bf)
+            p.save()
+        return p
+
+    def test_totals_use_frozen_cost_then_estimate(self):
+        a = self.costed("A", cost_bf=100)                       # today's cost: 900/piece
+        self.line(date(2026, 9, 3), a, qty=2, amount=3000, unit_cost=1000)   # frozen 1000
+        self.line(date(2026, 9, 4), a, qty=1, amount=1500)                    # estimated 900
+        r = analytics.profit(self.START, self.END)["total"]
+        self.assertEqual(r["revenue"], Decimal("4500"))
+        self.assertEqual(r["cost"], Decimal("2900.00"))
+        self.assertEqual(r["profit"], Decimal("1600.00"))
+        self.assertEqual(r["margin"], Decimal("35.6"))
+        self.assertEqual(r["estimated_lines"], 1)
+        self.assertEqual(r["coverage"], 100)
+
+    def test_lines_without_cost_are_left_out_of_margin(self):
+        a, b = self.costed("A", cost_bf=100), self.costed("B")   # B has no cost
+        self.line(date(2026, 9, 3), a, amount=1000, unit_cost=600)
+        self.line(date(2026, 9, 3), b, amount=3000)
+        r = analytics.profit(self.START, self.END)["total"]
+        self.assertEqual((r["revenue"], r["costed_revenue"]), (Decimal("4000"), Decimal("1000")))
+        self.assertEqual(r["margin"], Decimal("40.0"))
+        self.assertEqual(r["coverage"], 25)
+
+    def test_recut_counts_toward_source_and_can_lose_money(self):
+        src = self.costed("Src", cost_bf=100)                   # 900 per whole piece
+        self.line(date(2026, 9, 5), src, amount=1200)                          # direct sale
+        self.line(date(2026, 9, 6), None, amount=700, source=src,
+                  desc="Src 4x2x9 (recut from 6x2x9, cracked)")               # est. 900
+        r = analytics.profit(self.START, self.END)
+        cats = {c["key"]: c for c in r["categories"]}
+        self.assertEqual(cats["recut"]["profit"], Decimal("-200.00"))
+        self.assertEqual(cats["timber"]["profit"], Decimal("300.00"))
+        top = r["top_revenue"][0]
+        self.assertEqual((top["product"], top["revenue"], top["qty"], top["recuts"]),
+                         (src, Decimal("1900"), Decimal("2"), Decimal("1")))
+        self.assertEqual(top["profit"], Decimal("100.00"))
+
+    def test_custom_cut_estimated_from_species_cost(self):
+        self.costed("Mahogany", cost_bf=200)
+        s = Sale.objects.create(number="P-cut", date=at(date(2026, 9, 7)))
+        SaleItem.objects.create(sale=s, qty=Decimal("1"), board_feet_per_piece=Decimal("9"),
+                                rate=Decimal("290"), custom_description="Mahogany 6x2x9 (custom cut)")
+        cats = {c["key"]: c for c in analytics.profit(self.START, self.END)["categories"]}
+        self.assertEqual(cats["custom"]["cost"], Decimal("1800.00"))
+        self.assertEqual(cats["custom"]["margin"], Decimal("31.0"))
+
+    def test_previous_period_and_change(self):
+        a = self.costed("A", cost_bf=100)
+        self.line(date(2026, 9, 10), a, amount=2000, unit_cost=1000)         # profit 1000
+        self.line(date(2026, 8, 10), a, amount=1500, unit_cost=1000)         # profit 500
+        r = analytics.profit(self.START, self.END)
+        self.assertEqual(r["previous"]["profit"], Decimal("500.00"))
+        self.assertEqual(r["profit_change_pct"], Decimal("100.0"))
+
+    def test_monthly_series_and_lowest_margins(self):
+        a, b, c = self.costed("A", cost_bf=100), self.costed("B", cost_bf=100), self.costed("C")
+        self.line(date(2026, 8, 20), a, amount=2000, unit_cost=1000)
+        self.line(date(2026, 9, 20), b, amount=950, unit_cost=1000)           # loss
+        self.line(date(2026, 9, 21), c, amount=5000)                          # no cost
+        r = analytics.profit(date(2026, 8, 1), self.END)
+        self.assertEqual([(m["period"], m["profit"]) for m in r["months"]],
+                         [(date(2026, 8, 1), Decimal("1000.00")), (date(2026, 9, 1), Decimal("-50.00"))])
+        self.assertEqual([(x["product"], x["margin"]) for x in r["lowest_margin"]],
+                         [(b, Decimal("-5.3")), (a, Decimal("50.0"))])        # C: no cost, left out
+        top = {x["product"]: x for x in r["top_revenue"]}
+        self.assertIsNone(top[c]["profit"])
+
+    def test_stock_value(self):
+        self.costed("A", cost_bf=100, stock=10)       # 10 x 900 cost, 10 x 900 price (rate 100)
+        p = self.costed("B", cost_bf=50, stock=2)     # 2 x 450 cost, 2 x 900 price
+        self.costed("C", stock=5)                     # no cost: price only
+        self.costed("D", cost_bf=100, stock=0)        # nothing in stock
+        r = analytics.stock_value()
+        self.assertEqual(r["at_cost"], Decimal("9900.00"))
+        self.assertEqual(r["at_price"], Decimal("15300.00"))
+        self.assertEqual(r["potential_profit"], Decimal("900.00"))           # only costed stock
+        self.assertEqual(r["missing"], 1)
+
+
+class CostsPageTests(TestCase):
+    def setUp(self):
+        User.objects.create_user("yardstaff", password="pw12345!")
+        self.timber = Product.objects.create(
+            type=Product.TIMBER, name="Mahogany", species="Mahogany",
+            width=Decimal("12"), thickness=Decimal("2"), length=Decimal("9"),
+            rate_per_board_foot=Decimal("290"), cost_per_board_foot=Decimal("150"))
+        self.door = Product.objects.create(type=Product.DOOR, name="Panel door",
+                                           price=Decimal("35000"), door_height=2032, door_width=813)
+
+    def test_requires_login(self):
+        self.assertEqual(self.client.get(reverse("costs")).status_code, 302)
+
+    def test_sets_and_clears_costs(self):
+        self.client.login(username="yardstaff", password="pw12345!")
+        self.assertContains(self.client.get(reverse("costs")), f'name="cost_{self.door.pk}"')
+        r = self.client.post(reverse("costs"), {f"cost_{self.timber.pk}": "",
+                                                f"cost_{self.door.pk}": "28,000"})
+        self.assertRedirects(r, reverse("costs"))
+        self.timber.refresh_from_db(); self.door.refresh_from_db()
+        self.assertIsNone(self.timber.cost_per_board_foot)
+        self.assertEqual(self.door.cost_price, Decimal("28000"))
+
+    def test_negative_or_bad_costs_refused(self):
+        self.client.login(username="yardstaff", password="pw12345!")
+        self.client.post(reverse("costs"), {f"cost_{self.timber.pk}": "-5",
+                                            f"cost_{self.door.pk}": "abc"})
+        self.timber.refresh_from_db(); self.door.refresh_from_db()
+        self.assertEqual(self.timber.cost_per_board_foot, Decimal("150"))
+        self.assertIsNone(self.door.cost_price)
+
+    def test_door_form_saves_cost(self):
+        self.client.login(username="yardstaff", password="pw12345!")
+        self.client.post(reverse("door_edit", args=[self.door.pk]), {
+            "name": "Panel door", "size": "2032x813", "price": "35000", "cost_price": "27500"})
+        self.door.refresh_from_db()
+        self.assertEqual(self.door.cost_price, Decimal("27500"))
+
+
+class RecutBackfillTests(TestCase):
+    def test_existing_recut_lines_are_linked_to_their_source(self):
+        import importlib
+
+        from django.apps import apps as real_apps
+        mig = importlib.import_module("inventory.migrations.0015_costs")
+        src = Product.objects.create(type=Product.TIMBER, name="Mahogany", species="Mahogany",
+                                     width=Decimal("12"), thickness=Decimal("4"), length=Decimal("9"),
+                                     rate_per_board_foot=Decimal("290"))
+        s = Sale.objects.create(number="B-1")
+        line = dict(sale=s, qty=Decimal("1"), rate=Decimal("290"), board_feet_per_piece=Decimal("30"))
+        good = SaleItem.objects.create(
+            **line, custom_description="Mahogany 10x4x9 (recut from 12x4x9, cracked)")
+        odd = SaleItem.objects.create(
+            **line, custom_description="Cypress 10x4x9 (recut from 12x4x9, cracked)")
+        mig.link_recut_sources(real_apps, None)
+        good.refresh_from_db(); odd.refresh_from_db()
+        self.assertEqual(good.source_product, src)
+        self.assertIsNone(odd.source_product)           # no Cypress 12x4x9 in stock list
+
+
+class AnalyticsProfitPageTests(AnalyticsFixtures, TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("yardstaff", password="pw12345!")
+        self.client.force_login(self.user)
+
+    def test_prompts_for_costs_when_none_recorded(self):
+        self.sale(timezone.localdate(), lines=[(self.product("A"), 1, 900)])
+        r = self.client.get(reverse("analytics"))
+        self.assertContains(r, "Add your costs to see profit")
+        self.assertContains(r, reverse("costs"))
+
+    def test_shows_profit_once_costs_exist(self):
+        p = self.product("A")
+        p.cost_per_board_foot = Decimal("60")
+        p.save()
+        self.sale(timezone.localdate(), lines=[(p, 1, 900)])
+        r = self.client.get(reverse("analytics"))
+        self.assertNotContains(r, "Add your costs to see profit")
+        self.assertEqual(r.context["profit"]["total"]["profit"], Decimal("360.00"))  # 900 - 9x60
+        self.assertContains(r, "Gross profit")
+        self.assertContains(r, "chTrend")
+        self.assertContains(r, "What stands out")
+
+
+# --- Purchases --------------------------------------------------------------------
+
+from . import purchasing  # noqa: E402
+from .models import Purchase, PurchaseCharge  # noqa: E402
+
+
+class PurchaseMathTests(TestCase):
+    def test_to_kes_and_weighted_cost(self):
+        self.assertEqual(purchasing.to_kes("USD", Decimal("22213"), Decimal("130")), Decimal("2887690.00"))
+        self.assertEqual(purchasing.to_kes("KES", Decimal("77738"), Decimal("130")), Decimal("77738.00"))
+        w = purchasing.weighted_cost
+        self.assertEqual(w(Decimal("10"), None, Decimal("30"), Decimal("250")), Decimal("250"))       # no old cost
+        self.assertEqual(w(Decimal("0"), Decimal("200"), Decimal("30"), Decimal("250")), Decimal("250"))  # no old stock
+        self.assertEqual(w(Decimal("10"), Decimal("200"), Decimal("30"), Decimal("250")), Decimal("237.50"))
+
+    def test_numbers_restart_each_year(self):
+        self.assertEqual(purchasing.next_number(2026), "PUR-2026-001")
+        Purchase.objects.create(number="PUR-2026-001")
+        Purchase.objects.create(number="PUR-2025-007")
+        self.assertEqual(purchasing.next_number(2026), "PUR-2026-002")
+        self.assertEqual(purchasing.next_number(2025), "PUR-2025-008")
+
+
+class RecordPurchaseTests(TestCase):
+    # the notebook trip: USD 22,213 at 130 plus KSh expenses = 4,103,730
+    CHARGES = [("Timber", "USD", Decimal("22213")), ("Paperwork", "KES", Decimal("77738")),
+               ("Loading", "KES", Decimal("31802")), ("Truck", "KES", Decimal("270000")),
+               ("Driver", "KES", Decimal("5000")), ("Clearing", "KES", Decimal("777000")),
+               ("George expenses", "KES", Decimal("30000")), ("Offloading", "KES", Decimal("18000")),
+               ("Nakuru", "KES", Decimal("4600")), ("Nakuru", "KES", Decimal("1900"))]
+
+    def setUp(self):
+        self.user = User.objects.create_user("yardstaff", password="pw12345!")
+        mk = lambda w, t, l, **kw: Product.objects.create(  # noqa: E731
+            type=Product.TIMBER, name="Mahogany", species="Mahogany", width=Decimal(w),
+            thickness=Decimal(t), length=Decimal(l), rate_per_board_foot=Decimal("290"), **kw)
+        self.big = mk(12, 4, 9, stock_qty=Decimal("10"), cost_per_board_foot=Decimal("200"))  # 36 bd ft
+        self.long = mk(12, 2, 18)                                                              # 36 bd ft, no cost
+
+    def record(self, items, update_costs=True):
+        return purchasing.record_purchase(
+            date=date(2026, 10, 20), reference="Kampala", rate=Decimal("130"), note="",
+            charges=self.CHARGES, items=items, update_costs=update_costs, user=self.user)
+
+    def test_landed_cost_stock_and_costs(self):
+        p = self.record([(self.big, Decimal("300")), (self.long, Decimal("150")),
+                         (self.big, Decimal("50"))])                   # same size twice: merged
+        self.assertEqual(p.total_cost, Decimal("4103730.00"))
+        self.assertEqual(p.total_pieces, Decimal("500"))
+        self.assertEqual(p.total_board_feet, Decimal("18000"))
+        self.assertEqual(p.cost_per_board_foot, Decimal("227.99"))     # 4,103,730 / 18,000 = 227.985
+        self.assertEqual(p.charges.count(), 10)
+        self.assertEqual(p.items.count(), 2)
+
+        self.big.refresh_from_db(); self.long.refresh_from_db()
+        self.assertEqual(self.big.stock_qty, Decimal("360"))
+        # 10 old pieces at 200 + 350 new at 227.99 -> weighted average
+        self.assertEqual(self.big.cost_per_board_foot, Decimal("227.21"))
+        self.assertEqual(self.long.cost_per_board_foot, Decimal("227.99"))
+        item = p.items.get(product=self.big)
+        self.assertEqual((item.cost_before, item.cost_after), (Decimal("200.00"), Decimal("227.21")))
+
+        m = StockMovement.objects.filter(purchase=p)
+        self.assertEqual(m.count(), 2)
+        self.assertTrue(all(x.reason == StockMovement.RECEIVED for x in m))
+        self.assertEqual(m.get(product=self.big).delta, Decimal("350"))
+        self.assertIn(p.number, m.first().note)
+
+    def test_can_leave_costs_alone(self):
+        self.record([(self.big, Decimal("10"))], update_costs=False)
+        self.big.refresh_from_db()
+        self.assertEqual(self.big.cost_per_board_foot, Decimal("200"))
+        self.assertEqual(self.big.stock_qty, Decimal("20"))
+
+    def test_new_sales_pick_up_the_trip_cost(self):
+        self.record([(self.long, Decimal("100"))])
+        self.client.force_login(self.user)
+        self.client.post(reverse("sale_create"), {"product_id": [self.long.pk], "qty": ["1"]})
+        # 36 bd ft x (4,103,730 / 3,600 = 1,139.93)
+        self.assertEqual(SaleItem.objects.get().unit_cost, Decimal("41037.48"))
+
+
+class PurchasePageTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("yardstaff", password="pw12345!")
+        self.timber = Product.objects.create(
+            type=Product.TIMBER, name="Mahogany", species="Mahogany", width=Decimal("12"),
+            thickness=Decimal("4"), length=Decimal("9"), rate_per_board_foot=Decimal("290"))
+        self.door = Product.objects.create(type=Product.DOOR, name="Panel door", price=Decimal("35000"),
+                                           door_height=2032, door_width=813)
+
+    def post(self, **over):
+        data = {"date": "2026-10-20", "reference": "Kampala", "exchange_rate": "130",
+                "charge_desc": ["Timber", "Clearing"], "charge_currency": ["USD", "KES"],
+                "charge_amount": ["1,000", "20000"], "item_product": [str(self.timber.pk)],
+                "item_qty": ["10"], "update_costs": "on"}
+        data.update(over)
+        return self.client.post(reverse("purchase_create"), data)
+
+    def test_requires_login(self):
+        for name in ("purchase_list", "purchase_create"):
+            self.assertEqual(self.client.get(reverse(name)).status_code, 302)
+
+    def test_pages_load(self):
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse("purchase_list")), "No purchases recorded yet")
+        r = self.client.get(reverse("purchase_create"))
+        self.assertContains(r, f'value="{self.timber.pk}"')
+        self.assertNotContains(r, f'value="{self.door.pk}"')             # timber only
+        self.assertContains(self.client.get(reverse("product_list")), reverse("purchase_list"))
+
+    def test_records_trip_and_shows_it(self):
+        self.client.force_login(self.user)
+        r = self.post()
+        p = Purchase.objects.get()
+        self.assertRedirects(r, reverse("purchase_detail", args=[p.pk]))
+        self.assertEqual(p.total_cost, Decimal("150000.00"))              # 1,000 x 130 + 20,000
+        self.assertEqual(p.cost_per_board_foot, Decimal("416.67"))        # / 360 bd ft
+        self.timber.refresh_from_db()
+        self.assertEqual(self.timber.stock_qty, Decimal("10"))
+        self.assertEqual(self.timber.cost_per_board_foot, Decimal("416.67"))
+        r = self.client.get(reverse("purchase_detail", args=[p.pk]))
+        self.assertContains(r, "Clearing")
+        self.assertContains(self.client.get(reverse("purchase_list")), p.number)
+
+    def test_bad_input_saves_nothing_and_keeps_rows(self):
+        self.client.force_login(self.user)
+        cases = [
+            {"item_product": [""], "item_qty": [""]},                           # nothing arrived
+            {"charge_desc": [""], "charge_currency": ["KES"], "charge_amount": [""]},  # nothing paid
+            {"charge_amount": ["abc", "20000"]},
+            {"charge_desc": ["", "Clearing"]},                                  # amount without a name
+            {"item_product": [str(self.door.pk)]},                              # not timber
+            {"item_qty": ["0"]},
+            {"exchange_rate": "0"},
+            {"date": "someday"},
+        ]
+        for over in cases:
+            r = self.post(**over)
+            self.assertEqual(r.status_code, 200, over)
+            self.assertFalse(Purchase.objects.exists(), over)
+        self.timber.refresh_from_db()
+        self.assertEqual(self.timber.stock_qty, Decimal("0"))
+        self.assertContains(r, 'value="Clearing"')                              # rows kept
+
+
+
+class AnalyticsTakeawayTests(AnalyticsFixtures, TestCase):
+    START, END = date(2026, 9, 1), date(2026, 9, 30)
+
+    def item(self, d, product=None, qty=1, amount=0, unit_cost=None, source=None, desc=""):
+        AnalyticsFixtures.n += 1
+        s = Sale.objects.create(number=f"K-{AnalyticsFixtures.n}", date=at(d))
+        SaleItem.objects.create(sale=s, product=product, source_product=source, qty=Decimal(qty),
+                                rate=Decimal(amount) / Decimal(qty), custom_description=desc,
+                                unit_cost=Decimal(unit_cost) if unit_cost is not None else None)
+        s.recalculate_total()
+
+    def costed(self, name, cost_bf, **kw):
+        p = self.product(name, **kw)
+        p.cost_per_board_foot = Decimal(cost_bf)
+        p.save()
+        return p
+
+    def texts(self, today=TODAY):
+        prof = analytics.profit(self.START, self.END)
+        slow = analytics.slow_movers(today)
+        out = analytics.takeaways(prof, slow, analytics.stock_value(), analytics.outstanding(today))
+        return [(t["tone"], t["text"]) for t in out]
+
+    def test_recut_losses_and_loss_making_sizes_come_first(self):
+        big = self.costed("Big", 100, stock=0)          # 900 per piece
+        src = self.costed("Src", 100, stock=0)
+        self.item(date(2026, 9, 3), big, qty=10, amount=12000, unit_cost=900)    # +3,000
+        for _ in range(3):                                                        # 3 x -400
+            self.item(date(2026, 9, 4), None, amount=500, unit_cost=900, source=src,
+                      desc="Src 4x2x9 (recut from 6x2x9, cracked)")
+        t = self.texts()
+        self.assertEqual(t[0][0], "bad")
+        self.assertIn("Recuts lost KSh 1,200, wiping out 40% of the profit on full pieces", t[0][1])
+        self.assertTrue(any("sold at a loss overall: Src 6x2x9 — mostly as recuts" in x for _, x in t))
+        self.assertTrue(any(tone == "good" and "Big 6x2x9 made the most profit: KSh 3,000 (" in x
+                            for tone, x in t))
+
+    def test_top_revenue_with_thin_margin_is_flagged(self):
+        a = self.costed("A", 100, stock=0)
+        b = self.costed("B", 100, stock=0)
+        self.item(date(2026, 9, 3), a, amount=10000, unit_cost=9500)              # big, thin
+        self.item(date(2026, 9, 3), b, amount=3000, unit_cost=1000)               # small, fat
+        t = dict((x, tone) for tone, x in self.texts())
+        warn = [x for x in t if "brings in the most money" in x]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("A 6x2x9 brings in the most money (KSh 10,000) but keeps only 5.0%", warn[0])
+
+    def test_idle_stock_missing_costs_and_estimates(self):
+        idle = self.costed("Idle", 100, stock=20)                                  # 20 x 900
+        self.product("NoCost", stock=3)
+        self.item(TODAY - timedelta(days=70), idle, amount=1000)                  # no frozen cost
+        self.START = TODAY - timedelta(days=90)
+        self.END = TODAY
+        t = self.texts()
+        # 20 x 900 at cost, plus 3 never-sold pieces with no cost at selling price (3 x 900)
+        self.assertTrue(any("KSh 20,700 of stock hasn't sold in 60+ days, mostly Idle 6x2x9 (20 pieces)"
+                            in x for _, x in t))
+        self.assertTrue(any("1 item has no cost recorded" in x for _, x in t))
+        self.assertTrue(any("1 sale line is from before costs were tracked; its profit" in x for _, x in t))
+
+    def test_weekly_series_and_slow_stock_at_cost(self):
+        a = self.costed("A", 100, stock=4)
+        self.item(date(2026, 9, 2), a, amount=1000, unit_cost=600)
+        self.item(date(2026, 9, 6), a, amount=1000, unit_cost=600)                # same week
+        weeks = {w["period"]: w for w in analytics.profit(self.START, self.END)["weeks"]}
+        self.assertEqual(weeks[date(2026, 8, 31)]["profit"], Decimal("800.00"))
+        self.assertFalse(weeks[date(2026, 9, 7)]["has_cost"])
+        slow = {r["product"]: r for r in analytics.slow_movers(TODAY)}
+        self.assertEqual(slow[a]["cost_value"], Decimal("3600"))                   # 4 x 900
+        self.assertEqual(slow[a]["value"], Decimal("3600"))                        # rate 100 too
+
+
+
+# --- Navigation and home ------------------------------------------------------------
+
+class NavigationTests(TestCase):
+    def setUp(self):
+        User.objects.create_user("yardstaff", password="pw12345!")
+        self.client.login(username="yardstaff", password="pw12345!")
+
+    def sections(self, url):
+        r = self.client.get(url)
+        self.assertEqual(r.status_code, 200, url)
+        from inventory.templatetags.nav import nav_sections
+        return {s["key"]: s for s in nav_sections({"request": r.wsgi_request})}
+
+    def test_four_sections_light_up_with_their_pages(self):
+        cases = {
+            reverse("dashboard"): ("home", None),
+            reverse("sale_create"): ("sell", "Record sale"),
+            reverse("sale_list"): ("sell", "Sales"),
+            reverse("order_list"): ("sell", "Custom orders"),
+            reverse("product_list"): ("stock", "Stock"),
+            reverse("door_list"): ("stock", "Doors"),
+            reverse("purchase_list"): ("stock", "Purchases"),
+            reverse("costs"): ("stock", "Costs"),
+            reverse("analytics"): ("reports", "Analytics"),
+            reverse("reports"): ("reports", "Monthly books"),
+        }
+        for url, (section, sub) in cases.items():
+            s = self.sections(url)
+            self.assertEqual([k for k, v in s.items() if v["on"]], [section], url)
+            if sub:
+                self.assertEqual([i["label"] for i in s[section]["subs"] if i["on"]], [sub], url)
+
+    def test_tabs_sub_tabs_and_log_out_render(self):
+        html = self.client.get(reverse("door_list")).content.decode()
+        for label in (">Home<", ">Sell<", ">Stock<", ">Reports<", ">Purchases<", ">Costs<"):
+            self.assertIn(label, html)
+        self.assertNotIn(">Custom orders<", html)                     # other sections' tabs hidden
+        self.assertIn(f'action="{reverse("logout")}"', html)
+        self.assertNotIn("navtoggle", html)                           # no hamburger any more
+
+    def test_log_out_works(self):
+        r = self.client.post(reverse("logout"))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(self.client.get(reverse("dashboard")).status_code, 302)
+
+
+class HomeTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("yardstaff", password="pw12345!", first_name="wanjiru")
+        self.client.force_login(self.user)
+
+    def timber(self, name, stock, threshold=10):
+        return Product.objects.create(type=Product.TIMBER, name=name, species=name, width=Decimal("6"),
+                                      thickness=Decimal("2"), length=Decimal("9"),
+                                      rate_per_board_foot=Decimal("100"), stock_qty=Decimal(stock),
+                                      low_stock_threshold=Decimal(threshold))
+
+    def sell(self, product, days_ago=1, qty=1):
+        s = Sale.objects.create(number=f"H-{product.pk}-{days_ago}",
+                                date=timezone.now() - timedelta(days=days_ago))
+        SaleItem.objects.create(sale=s, product=product, qty=Decimal(qty), rate=Decimal("900"))
+        s.recalculate_total()
+        Payment.objects.create(sale=s, amount=s.total)
+        StockMovement.objects.create(product=product, delta=-Decimal(qty), resulting_qty=product.stock_qty,
+                                     reason=StockMovement.SALE, sale=s)
+
+    def test_primary_action_and_greeting(self):
+        r = self.client.get(reverse("dashboard"))
+        self.assertContains(r, "Record a sale")
+        self.assertContains(r, f'href="{reverse("sale_create")}" class="primary"')
+        self.assertContains(r, "Wanjiru")
+        self.assertContains(r, "Nothing needs attention right now.")
+
+    def test_only_relevant_low_stock_is_flagged(self):
+        never = self.timber("Never", 0)          # empty size nobody buys: not news
+        selling = self.timber("Selling", 3)      # low and selling
+        gone = self.timber("Gone", 0)            # sold out recently
+        self.timber("Plenty", 50)
+        self.sell(selling, days_ago=2)
+        self.sell(gone, days_ago=5)
+        texts = [a["text"] for a in self.client.get(reverse("dashboard")).context["attention"]]
+        self.assertIn("Gone 6x2x9: out of stock", texts)
+        self.assertIn("Selling 6x2x9: 3 left", texts)                # 90 days at this pace: no countdown
+        self.assertFalse(any("Never" in t or "Plenty" in t for t in texts), texts)
+
+    def test_countdown_shown_when_running_out_soon(self):
+        fast = self.timber("Fast", 4)
+        self.sell(fast, days_ago=1, qty=30)                          # 1 a day: 4 days left
+        texts = [a["text"] for a in self.client.get(reverse("dashboard")).context["attention"]]
+        self.assertIn("Fast 6x2x9: 4 left — about 4 days at the current pace", texts)
+
+    def test_orders_needing_action_and_money_owed(self):
+        from .models import CustomOrder
+        today = timezone.localdate()
+        CustomOrder.objects.create(number="O-1", customer_name="Ann", quoted_price=1000,
+                                   status=CustomOrder.READY)
+        CustomOrder.objects.create(number="O-2", customer_name="Ben", quoted_price=1000,
+                                   status=CustomOrder.IN_PROGRESS, target_date=today - timedelta(days=1))
+        CustomOrder.objects.create(number="O-3", customer_name="Cy", quoted_price=1000,
+                                   status=CustomOrder.IN_PROGRESS, target_date=today + timedelta(days=20))
+        Sale.objects.create(number="OWE-1", total=Decimal("2500"))
+        texts = [a["text"] for a in self.client.get(reverse("dashboard")).context["attention"]]
+        self.assertIn("O-1 for Ann is ready — call them to collect", texts)
+        self.assertTrue(any(t.startswith("O-2 for Ben was due") for t in texts), texts)
+        self.assertFalse(any("O-3" in t for t in texts))
+        self.assertIn("Customers owe 2,500 KSh across 1 sale", texts)

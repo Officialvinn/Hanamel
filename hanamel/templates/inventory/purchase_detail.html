@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% load money %}
+{% block title %}{{ purchase.number }} — Hanamel{% endblock %}
+{% block css %}
+.sumgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:22px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+.two > *{min-width:0}
+.tot td{font-weight:700;border-top:2px solid var(--ink)}
+.up{color:var(--oxide)} .down{color:var(--mark-deep)}
+@media (max-width:900px){.two{grid-template-columns:1fr}}
+@media (max-width:640px){.sumgrid{grid-template-columns:1fr 1fr;gap:10px}
+  .sumgrid .stat{padding:14px}
+  .sumgrid .v{font-size:1rem;white-space:nowrap}}
+{% endblock %}
+{% block content %}
+<div class="head">
+  <div>
+    <h1 class="num">{{ purchase.number }}</h1>
+    <p class="sub">{{ purchase.date|date:"j F Y" }}{% if purchase.reference %} · {{ purchase.reference }}{% endif %}
+      · KSh {{ purchase.exchange_rate|floatformat:"-4" }} per USD</p>
+  </div>
+  <a href="{% url 'purchase_list' %}" class="btn btn-ghost">All purchases</a>
+</div>
+
+<div class="sumgrid">
+  <div class="stat"><div class="k">Landed cost</div><div class="v">{{ purchase.total_cost|money:0 }}</div></div>
+  <div class="stat"><div class="k">Pieces</div><div class="v">{{ purchase.total_pieces|floatformat:0 }}</div></div>
+  <div class="stat"><div class="k">Board feet</div><div class="v">{{ purchase.total_board_feet|floatformat:"0g" }}</div></div>
+  <div class="stat"><div class="k">Cost per bd ft</div><div class="v">{{ purchase.cost_per_board_foot|money }}</div></div>
+</div>
+
+<div class="two">
+  <div>
+    <h2>What you paid</h2>
+    <div class="panel">
+      <table class="stack">
+        <tr class="hdr"><th>Charge</th><th class="r">Amount</th><th class="r">KSh</th></tr>
+        {% for c in purchase.charges.all %}
+        <tr>
+          <td>{{ c.description }}</td>
+          <td class="r num" data-label="Amount">{{ c.get_currency_display }} {{ c.amount|amount }}</td>
+          <td class="r num" data-label="KSh">{{ c.amount_kes|amount:0 }}</td>
+        </tr>
+        {% endfor %}
+        <tr class="tot"><td>Total</td><td class="r"></td><td class="r num" data-label="KSh">{{ purchase.total_cost|amount:0 }}</td></tr>
+      </table>
+    </div>
+  </div>
+  <div>
+    <h2>What arrived</h2>
+    <div class="panel">
+      <table class="stack">
+        <tr class="hdr"><th>Size</th><th class="r">Pieces</th><th class="r">Bd ft</th><th class="r">Cost/bd ft</th></tr>
+        {% for it in purchase.items.all %}
+        <tr>
+          <td><a href="{% url 'stock_history' it.product.pk %}">{{ it.product }}</a></td>
+          <td class="r num" data-label="Pieces">{{ it.qty|floatformat:0 }}</td>
+          <td class="r num" data-label="Bd ft">{{ it.board_feet|floatformat:"0g" }}</td>
+          <td class="r num" data-label="Cost/bd ft">
+            {% if it.cost_after != it.cost_before %}{% if it.cost_before is not None %}<span class="meta">{{ it.cost_before|amount }} →</span> {% endif %}{% endif %}{{ it.cost_after|amount }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+</div>
+{% if purchase.note %}<h2>Notes</h2><div class="panel" style="padding:14px 16px;white-space:pre-wrap">{{ purchase.note }}</div>{% endif %}
+{% endblock %}

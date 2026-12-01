@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+{% load money %}
+{% block title %}Costs — Hanamel{% endblock %}
+{% block css %}
+.crow{display:grid;grid-template-columns:1fr 120px;gap:6px 14px;align-items:center;
+  padding:11px 14px;border-bottom:1px solid var(--rule)}
+.crow:last-child{border-bottom:none}
+.crow .nm{font-family:var(--mono);font-weight:600;font-size:.92rem}
+.crow .sub2{font-size:.76rem;color:var(--ink-soft);margin-top:2px}
+.crow input{padding:8px 10px;text-align:right;font-family:var(--mono)}
+.crow input.changed{border-color:var(--mark);background:var(--mark-soft);font-weight:600}
+.mg{font-family:var(--mono);font-size:.74rem;font-weight:600}
+.mg.ok{color:var(--mark-deep)} .mg.thin{color:#8A6D1E} .mg.loss{color:var(--oxide)} .mg.none{color:var(--ink-soft);font-weight:400}
+.ghead{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin:26px 0 10px}
+.ghead h2{margin:0}
+.setall{display:flex;gap:8px;align-items:center}
+.setall input{width:120px;padding:8px 10px;text-align:right;font-family:var(--mono)}
+.setall .btn{padding:8px 14px}
+.unit{font-family:var(--mono);font-size:.68rem;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-soft)}
+.savebar{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--rule);
+  padding:14px 14px calc(14px + env(safe-area-inset-bottom));display:flex;
+  justify-content:space-between;align-items:center;gap:14px;margin-top:18px;
+  box-shadow:0 -6px 20px rgba(24,32,40,.08);border-radius:var(--r)}
+.savebar .count{font-family:var(--mono);font-size:.8rem;color:var(--ink-soft)}
+@media (max-width:640px){
+  .crow{grid-template-columns:1fr 110px}
+  .setall{width:100%}
+  .setall input{flex:1;width:auto}
+}
+{% endblock %}
+
+{% block content %}
+<div class="head">
+  <div>
+    <h1>Costs</h1>
+    <p class="sub">What the yard pays for its stock. This is what profit and margins on the
+      Analytics page are worked out from. Leave a box blank if you don't know it yet.</p>
+  </div>
+  <a href="{% url 'analytics' %}" class="btn btn-ghost">Analytics</a>
+</div>
+
+<form method="post" id="costform">
+  {% csrf_token %}
+
+  {% for g in timber_groups %}
+  <div class="ghead">
+    <h2>{{ g.species }} <span class="unit">· KSh per board foot</span></h2>
+    <div class="setall">
+      <input type="number" step="0.01" min="0" placeholder="All sizes" aria-label="Cost per board foot for all {{ g.species }}"
+             data-group="g{{ forloop.counter }}">
+      <button type="button" class="btn btn-ghost" data-apply="g{{ forloop.counter }}">Set all</button>
+    </div>
+  </div>
+  <div class="panel">
+    {% for p in g.items %}
+    <div class="crow">
+      <div>
+        <div class="nm">{{ p.width_display }}×{{ p.thickness_display }}×{{ p.length_display }}</div>
+        <div class="sub2">sells at {{ p.rate_per_board_foot|amount:0 }}/bd ft ·
+          <span class="mg" data-margin></span></div>
+      </div>
+      <input type="number" step="0.01" min="0" name="cost_{{ p.pk }}" class="g{{ forloop.parentloop.counter }}"
+             value="{{ p.cost_per_board_foot|default_if_none:''|floatformat:'-2' }}"
+             data-price="{{ p.rate_per_board_foot|default_if_none:''|stringformat:'s' }}"
+             placeholder="—" aria-label="Cost per board foot for {{ p }}">
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+
+  {% if doors %}
+  <div class="ghead"><h2>Doors <span class="unit">· KSh per door</span></h2></div>
+  <div class="panel">
+    {% for p in doors %}
+    <div class="crow">
+      <div>
+        <div class="nm">{% if p.species %}{{ p.species }} {% endif %}{{ p.name }}</div>
+        <div class="sub2">{{ p.door_size_inches }} · sells at {{ p.price|amount:0 }} ·
+          <span class="mg" data-margin></span></div>
+      </div>
+      <input type="number" step="0.01" min="0" name="cost_{{ p.pk }}"
+             value="{{ p.cost_price|default_if_none:''|floatformat:'-2' }}"
+             data-price="{{ p.price|default_if_none:''|stringformat:'s' }}"
+             placeholder="—" aria-label="Cost per door for {{ p }}">
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if finished %}
+  <div class="ghead"><h2>Finished products <span class="unit">· KSh per piece</span></h2></div>
+  <div class="panel">
+    {% for p in finished %}
+    <div class="crow">
+      <div>
+        <div class="nm">{{ p.name }}</div>
+        <div class="sub2">sells at {{ p.price|amount:0 }} · <span class="mg" data-margin></span></div>
+      </div>
+      <input type="number" step="0.01" min="0" name="cost_{{ p.pk }}"
+             value="{{ p.cost_price|default_if_none:''|floatformat:'-2' }}"
+             data-price="{{ p.price|default_if_none:''|stringformat:'s' }}"
+             placeholder="—" aria-label="Cost per piece for {{ p }}">
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <div class="savebar">
+    <span class="count" id="changed">No changes yet</span>
+    <button type="submit" class="btn" id="save" disabled>Save costs</button>
+  </div>
+</form>
+{% endblock %}
+
+{% block js %}
+<script>
+(function(){
+  var inputs = [].slice.call(document.querySelectorAll('.crow input'));
+  var save = document.getElementById('save'), count = document.getElementById('changed');
+  inputs.forEach(function(i){ i.dataset.start = i.value; });
+
+  function margin(i){
+    var out = i.closest('.crow').querySelector('[data-margin]');
+    var price = parseFloat(i.dataset.price), cost = parseFloat(i.value);
+    if (i.value === '' || !(price > 0)) { out.className = 'mg none'; out.textContent = 'no cost yet'; return; }
+    var m = (price - cost) / price * 100;
+    out.className = 'mg ' + (m < 0 ? 'loss' : m < 15 ? 'thin' : 'ok');
+    out.textContent = (m < 0 ? 'loss ' : 'margin ') + m.toFixed(1) + '%';
+  }
+  function sync(){
+    var n = 0;
+    inputs.forEach(function(i){
+      var on = i.value !== i.dataset.start;
+      i.classList.toggle('changed', on); if (on) n++;
+      margin(i);
+    });
+    count.textContent = n ? n + ' change' + (n === 1 ? '' : 's') : 'No changes yet';
+    save.disabled = n === 0;
+  }
+  inputs.forEach(function(i){ i.addEventListener('input', sync); });
+
+  // "Set all" copies one figure into every size of that species
+  document.querySelectorAll('[data-apply]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var g = btn.dataset.apply, src = document.querySelector('[data-group="' + g + '"]');
+      if (src.value === '') { src.focus(); return; }
+      document.querySelectorAll('input.' + g).forEach(function(i){ i.value = src.value; });
+      sync();
+    });
+  });
+  sync();
+})();
+</script>
+{% endblock %}

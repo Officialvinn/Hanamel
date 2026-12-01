@@ -3,7 +3,7 @@
 {% block css %}
 .formwrap{max-width:680px}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px}
 .sizebox{display:grid;grid-template-columns:1fr 120px;gap:18px;align-items:center;
   border:1px solid var(--rule);border-radius:var(--r);padding:16px;margin-bottom:18px;background:#FBFDFC}
 .sizebox .field:last-child{margin-bottom:0}
@@ -19,7 +19,8 @@
 .preview .dim{font-family:var(--mono);font-size:.72rem;color:var(--ink-soft);text-align:center;line-height:1.4}
 .hint{font-size:.8rem;color:var(--ink-soft);margin-top:6px}
 .opt{text-transform:none;letter-spacing:0}
-.check{display:flex;gap:10px;align-items:center;font-size:.92rem;margin:8px 0 0}
+.check{display:flex;gap:10px;align-items:center;font-size:.92rem;margin:8px 0 0;
+  font-family:var(--sans);text-transform:none;letter-spacing:0;font-weight:400;color:var(--ink)}
 .check input{width:auto}
 .photobox{display:grid;grid-template-columns:110px 1fr;gap:16px;align-items:center;
   border:1px solid var(--rule);border-radius:var(--r);padding:14px;margin-bottom:18px;background:#FBFDFC}
@@ -106,6 +107,11 @@
       <label for="pr">Price (KSh)</label>
       <input type="number" id="pr" name="price" min="1" step="0.01" required
              value="{{ values.price }}">
+    </div>
+    <div class="field">
+      <label for="cp">Cost (KSh) <span class="opt">(what you pay)</span></label>
+      <input type="number" id="cp" name="cost_price" min="0" step="0.01"
+             value="{{ values.cost_price }}" placeholder="optional">
     </div>
     {% if not door %}
     <div class="field">

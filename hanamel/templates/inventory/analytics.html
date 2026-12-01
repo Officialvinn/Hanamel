@@ -1,0 +1,441 @@
+{% extends "base.html" %}
+{% load money %}
+{% block title %}Analytics — Hanamel{% endblock %}
+{% block css %}
+/* ---- filter ---- */
+.filter{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end;margin-bottom:24px}
+.presets{display:flex;gap:6px;flex-wrap:wrap}
+.presets a{font-family:var(--mono);font-size:.8rem;padding:9px 13px;border:1px solid var(--rule);
+  border-radius:var(--r);color:var(--ink);background:var(--card)}
+.presets a:hover{text-decoration:none;border-color:var(--ink-soft)}
+.presets a.on{background:var(--mark-soft);border-color:var(--mark);color:var(--mark-deep);font-weight:600}
+.custom-range{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap}
+.custom-range .field{margin:0}
+.custom-range input{width:auto}
+
+/* ---- layout ---- */
+.sec{margin-bottom:34px}
+.sec h2{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+.sec h2 .note{font-family:var(--sans);font-size:.78rem;text-transform:none;letter-spacing:0;
+  color:var(--ink-soft);font-weight:400}
+.sec .panel{overflow-x:auto}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+.two > *{min-width:0}
+.panel h3{font-family:var(--mono);font-size:.68rem;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--ink-soft);font-weight:600;margin:0;padding:14px 16px 6px}
+.foot{font-size:.8rem;color:var(--ink-soft);padding:10px 16px 14px;line-height:1.5}
+.empty-sm{padding:22px 16px;color:var(--ink-soft);font-size:.88rem}
+.meta{font-size:.76rem;color:var(--ink-soft)}
+.neg{color:var(--oxide)!important}
+.pos{color:var(--mark-deep)}
+
+/* ---- headline figures ---- */
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:26px}
+.kpi{background:var(--card);border:1px solid var(--rule);border-radius:var(--r);padding:16px 18px;min-width:0}
+.kpi .k{font-family:var(--mono);font-size:.66rem;letter-spacing:.11em;text-transform:uppercase;color:var(--ink-soft)}
+.kpi .v{font-family:var(--mono);font-size:1.55rem;font-weight:600;margin-top:6px;letter-spacing:-.02em;
+  white-space:nowrap}
+.kpi .v .cur{font-size:.6em;font-weight:500;color:var(--ink-soft);margin-right:.3em;letter-spacing:0}
+.kpi .s{font-size:.78rem;color:var(--ink-soft);margin-top:6px;line-height:1.45}
+.kpi.lead{border-color:var(--mark);box-shadow:inset 3px 0 0 var(--mark)}
+.kpi.lead.loss{border-color:var(--oxide);box-shadow:inset 3px 0 0 var(--oxide)}
+.chg{display:inline-block;font-family:var(--mono);font-size:.74rem;font-weight:600;
+  padding:2px 7px;border-radius:2px;margin-right:6px}
+.chg.up{background:var(--mark-soft);color:var(--mark-deep)}
+.chg.down{background:var(--oxide-soft);color:var(--oxide)}
+
+/* ---- what stands out ---- */
+.takes{list-style:none;margin:0;padding:0}
+.takes li{display:grid;grid-template-columns:10px 1fr;gap:12px;padding:12px 16px;
+  border-bottom:1px solid var(--rule);font-size:.92rem;line-height:1.55}
+.takes li:last-child{border-bottom:none}
+.takes .dot{width:10px;height:10px;border-radius:50%;margin-top:6px;background:var(--ink-soft)}
+.takes .bad .dot{background:var(--oxide)}
+.takes .warn .dot{background:#D9A21B}
+.takes .good .dot{background:var(--mark)}
+.takes .info .dot{background:#9AA5AD}
+
+/* ---- charts ---- */
+.chartbox{padding:16px 16px 10px}
+.chartbox .lead{font-family:var(--mono);font-size:.66rem;letter-spacing:.11em;
+  text-transform:uppercase;color:var(--ink-soft);margin-bottom:10px}
+.chartbox .canvas{position:relative;height:240px}
+
+/* ---- tables ---- */
+.bar{height:6px;border-radius:3px;background:var(--mark-soft);margin-top:6px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--mark)}
+.bar.loss i{background:var(--oxide)}
+.pill-red{background:var(--oxide-soft);color:var(--oxide);font-weight:600}
+.pill-grey{background:#EEF1EF;color:var(--ink-soft)}
+.toggle{display:inline-flex;border:1px solid var(--rule);border-radius:var(--r);overflow:hidden}
+.toggle button{font-family:var(--mono);font-size:.74rem;padding:7px 12px;background:var(--card);
+  border:none;color:var(--ink-soft);cursor:pointer;text-transform:none;letter-spacing:0}
+.toggle button[aria-pressed="true"]{background:var(--mark-soft);color:var(--mark-deep);font-weight:600}
+.callout{display:grid;grid-template-columns:1fr auto;gap:16px;align-items:center;padding:20px 22px}
+.callout p{margin:0;color:var(--ink-soft);font-size:.9rem;line-height:1.55}
+.callout strong{display:block;color:var(--ink);font-size:1rem;margin-bottom:4px}
+
+/* ---- money owed ---- */
+.ages{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+.age{background:var(--card);border:1px solid var(--rule);border-radius:var(--r);padding:14px 16px}
+.age .k{font-family:var(--mono);font-size:.66rem;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-soft)}
+.age .v{font-family:var(--mono);font-size:1.15rem;font-weight:600;margin-top:6px}
+.age .n{font-size:.78rem;color:var(--ink-soft);margin-top:2px}
+.age.warn .v{color:var(--oxide)}
+
+@media (max-width:1000px){.two{grid-template-columns:1fr}}
+@media (max-width:760px){
+  .kpis{grid-template-columns:1fr 1fr;gap:10px}
+  .ages{grid-template-columns:1fr 1fr}
+}
+@media (max-width:640px){
+  .custom-range{width:100%}
+  .custom-range .field{flex:1;min-width:130px}
+  .custom-range input{width:100%}
+  .kpi{padding:13px 14px}
+  .kpi .v{font-size:clamp(.9rem, 4.4vw, 1.2rem)}   /* fits a half-width tile down to 320px */
+  .chartbox .canvas{height:210px}
+  .callout{grid-template-columns:1fr;padding:18px 16px}
+  .takes li{padding:12px 14px;font-size:.9rem}
+  table.stack tr{padding:12px 16px}
+}
+{% endblock %}
+
+{% block content %}
+<h1>Analytics</h1>
+<p class="sub">{% if all_time %}All time: {% endif %}{{ start|date:"j M Y" }} – {{ end|date:"j M Y" }}
+  {% if compare %}· compared with the {{ days }} day{{ days|pluralize }} before{% endif %}</p>
+
+<div class="filter">
+  <div class="presets" aria-label="Quick ranges">
+    {% for p in presets %}
+    <a href="?start={{ p.start|date:'Y-m-d' }}&end={{ today|date:'Y-m-d' }}" class="{% if p.on %}on{% endif %}">
+      {% if p.days == 365 %}1 year{% else %}{{ p.days }} days{% endif %}</a>
+    {% endfor %}
+    <a href="?range=all" class="{% if all_time %}on{% endif %}">All time</a>
+  </div>
+  <form method="get" class="custom-range">
+    <div class="field"><label for="fs">From</label>
+      <input type="date" id="fs" name="start" value="{{ start|date:'Y-m-d' }}" max="{{ today|date:'Y-m-d' }}"></div>
+    <div class="field"><label for="fe">To</label>
+      <input type="date" id="fe" name="end" value="{{ end|date:'Y-m-d' }}" max="{{ today|date:'Y-m-d' }}"></div>
+    <button type="submit" class="btn btn-ghost">Apply</button>
+  </form>
+</div>
+
+{% with t=profit.total %}
+{# ---- headline figures ---- #}
+<div class="kpis">
+  <div class="kpi">
+    <div class="k">Revenue</div>
+    <div class="v"><span class="cur">KSh</span>{{ revenue.current|amount:0 }}</div>
+    <div class="s">{% if compare and revenue.change_pct is not None %}<span class="chg {% if revenue.change_pct >= 0 %}up{% else %}down{% endif %}">{% if revenue.change_pct >= 0 %}▲{% else %}▼{% endif %} {{ revenue.change_abs }}%</span>{% endif %}{{ revenue.current_count }} sale{{ revenue.current_count|pluralize }}</div>
+  </div>
+  <div class="kpi lead {% if t.has_cost and t.profit < 0 %}loss{% endif %}">
+    <div class="k">Gross profit</div>
+    {% if t.has_cost %}
+    <div class="v {% if t.profit < 0 %}neg{% else %}pos{% endif %}"><span class="cur">KSh</span>{{ t.profit|amount:0 }}</div>
+    <div class="s">{% if compare and profit.profit_change_pct is not None %}<span class="chg {% if profit.profit_change_pct >= 0 %}up{% else %}down{% endif %}">{% if profit.profit_change_pct >= 0 %}▲{% else %}▼{% endif %} {{ profit.profit_change_pct|stringformat:"s"|cut:"-" }}%</span>{% endif %}after {{ t.cost|money:0 }} cost of goods</div>
+    {% else %}
+    <div class="v">—</div><div class="s"><a href="{% url 'costs' %}">Add costs</a> to see profit</div>
+    {% endif %}
+  </div>
+  <div class="kpi">
+    <div class="k">Margin</div>
+    <div class="v {% if t.margin < 0 %}neg{% endif %}">{% if t.margin is not None %}{{ t.margin }}%{% else %}—{% endif %}</div>
+    <div class="s">{% if compare and profit.previous.margin is not None %}{{ profit.previous.margin }}% the period before{% else %}of sales kept as profit{% endif %}</div>
+  </div>
+  <div class="kpi">
+    <div class="k">Recuts</div>
+    {% if recut %}
+    <div class="v {% if recut.has_cost and recut.profit < 0 %}neg{% endif %}"><span class="cur">KSh</span>{% if recut.has_cost %}{{ recut.profit|amount:0 }}{% else %}{{ recut.revenue|amount:0 }}{% endif %}</div>
+    <div class="s">{% if recut.has_cost %}{% if recut.profit < 0 %}lost{% else %}made{% endif %} on {{ recut.revenue|money:0 }} of recut sales{% else %}recut sales{% endif %}</div>
+    {% else %}
+    <div class="v">—</div><div class="s">no recuts in this period</div>
+    {% endif %}
+  </div>
+  <div class="kpi">
+    <div class="k">Stock at cost</div>
+    <div class="v">{% if stock_value.at_cost %}<span class="cur">KSh</span>{{ stock_value.at_cost|amount:0 }}{% else %}—{% endif %}</div>
+    <div class="s">{% if stock_value.at_cost %}{{ stock_value.potential_profit|money:0 }} profit waiting in it{% else %}{{ stock_value.at_price|money:0 }} at selling price{% endif %}</div>
+  </div>
+  <div class="kpi">
+    <div class="k">Money owed</div>
+    <div class="v {% if owed.total >= 1 %}neg{% endif %}"><span class="cur">KSh</span>{{ owed.total|amount:0 }}</div>
+    <div class="s">{{ owed.count }} unpaid sale{{ owed.count|pluralize }} · as of today</div>
+  </div>
+</div>
+
+{% if not t.has_cost and revenue.current %}
+<div class="panel callout" style="margin-bottom:26px">
+  <div><strong>Add your costs to see profit</strong>
+    <p>Record what you pay per board foot for timber and per piece for doors, or record a
+       purchase. Every sale, including past ones, then shows its profit and margin.</p></div>
+  <a href="{% url 'costs' %}" class="btn">Add costs</a>
+</div>
+{% endif %}
+{% endwith %}
+
+{# ---- what stands out ---- #}
+{% if takeaways %}
+<section class="sec">
+  <h2>What stands out</h2>
+  <div class="panel">
+    <ul class="takes">
+      {% for k in takeaways %}
+      <li class="{{ k.tone }}"><span class="dot" aria-hidden="true"></span>
+        <span>{{ k.text }}{% if k.link %} <a href="{% url k.link %}">Add costs</a>{% endif %}</span></li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>
+{% endif %}
+
+{# ---- profit over time ---- #}
+{% if revenue.current %}
+<section class="sec">
+  <div class="two">
+    <div class="panel chartbox">
+      <div class="lead">Revenue and profit per {% if weekly %}week{% else %}month{% endif %}</div>
+      <div class="canvas"><canvas id="chTrend" role="img" aria-label="Revenue and profit over time"></canvas></div>
+    </div>
+    <div class="panel">
+      <h3>Profit by category</h3>
+      {% if charts.categories.labels %}
+      <div class="chartbox" style="padding-top:0"><div class="canvas" style="height:150px">
+        <canvas id="chCats" role="img" aria-label="Profit by category"></canvas></div></div>
+      {% endif %}
+      <table class="stack">
+        <tr class="hdr"><th>Category</th><th class="r">Revenue</th><th class="r">Profit</th><th class="r">Margin</th></tr>
+        {% for c in profit.categories %}
+        <tr>
+          <td>{{ c.label }}</td>
+          <td class="r num" data-label="Revenue">{{ c.revenue|amount:0 }}</td>
+          <td class="r num {% if c.profit < 0 %}neg{% endif %}" data-label="Profit">{% if c.has_cost %}{{ c.profit|amount:0 }}{% else %}—{% endif %}</td>
+          <td class="r num" data-label="Margin">{% if c.margin is not None %}<span class="pill {% if c.margin < 0 %}pill-red{% elif c.margin < 15 %}pill-grey{% else %}pill-ok{% endif %}">{{ c.margin }}%</span>{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{# ---- pieces ---- #}
+<section class="sec">
+  <div class="two">
+    <div>
+      <h2>Top pieces
+        {% if profit.top_profit %}
+        <span class="toggle" role="group" aria-label="Rank pieces by">
+          <button type="button" data-rank="profit" aria-pressed="true">Most profit</button>
+          <button type="button" data-rank="revenue" aria-pressed="false">Most revenue</button>
+        </span>{% endif %}</h2>
+      {% if profit.top_profit %}
+      {% include "inventory/_pieces_table.html" with rows=profit.top_profit rank="profit" hide=False %}
+      {% include "inventory/_pieces_table.html" with rows=profit.top_revenue rank="revenue" hide=True %}
+      {% else %}
+      {% include "inventory/_pieces_table.html" with rows=profit.top_revenue rank="revenue" hide=False %}
+      {% endif %}
+      <div class="foot" style="padding:8px 2px 0">Recuts count toward the stocked piece they were cut from.</div>
+    </div>
+    <div>
+      <h2>Lowest margins <span class="note">sizes with a full cost record</span></h2>
+      <div class="panel">
+        {% if profit.lowest_margin %}
+        <table class="stack">
+          <tr class="hdr"><th>Piece</th><th class="r">Revenue</th><th class="r">Profit</th><th class="r">Margin</th></tr>
+          {% for r in profit.lowest_margin %}
+          <tr>
+            <td>{{ r.product }}{% if r.recuts %}<div class="meta">{{ r.recuts|floatformat:0 }} of {{ r.qty|floatformat:0 }} sold as recuts</div>{% endif %}</td>
+            <td class="r num" data-label="Revenue">{{ r.revenue|amount:0 }}</td>
+            <td class="r num {% if r.profit < 0 %}neg{% endif %}" data-label="Profit">{{ r.profit|amount:0 }}</td>
+            <td class="r num" data-label="Margin"><span class="pill {% if r.margin < 0 %}pill-red{% elif r.margin < 15 %}pill-grey{% else %}pill-ok{% endif %}">{{ r.margin }}%</span></td>
+          </tr>
+          {% endfor %}
+        </table>
+        <div class="foot">Red: sold at a loss. A recut's cost is the whole stocked piece it was cut from.</div>
+        {% else %}<div class="empty-sm">Add costs to see which pieces earn the least.</div>{% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+
+{# ---- recuts ---- #}
+<section class="sec">
+  <h2>Recuts <span class="note">cracked pieces sold at a smaller size</span></h2>
+  <div class="two">
+    <div class="panel">
+      <h3>Where the offcuts come from</h3>
+      {% if recuts.top %}
+      <table class="stack">
+        <tr class="hdr"><th>Stocked size</th><th class="r">Recut</th><th class="r">Bd ft lost</th><th class="r">Lost (KSh)</th></tr>
+        {% for r in recuts.top %}
+        <tr>
+          <td>{{ r.product }}<div class="bar loss"><i style="width:{{ r.share }}%"></i></div></td>
+          <td class="r num" data-label="Recut">{{ r.pieces|floatformat:0 }}</td>
+          <td class="r num" data-label="Bd ft lost">{{ r.bf|floatformat:"0g" }}</td>
+          <td class="r num" data-label="Lost">{{ r.value|amount:0 }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      <div class="foot">Offcuts valued at selling price: {{ recuts.total|money:0 }} from {{ recuts.total_bf|floatformat:"0g" }} board feet.</div>
+      {% else %}<div class="empty-sm">No recuts in this period.</div>{% endif %}
+    </div>
+    <div class="panel">
+      <h3>Recut sales</h3>
+      {% if recut %}
+      <table class="stack">
+        <tr class="hdr"><th>Figure</th><th class="r">KSh</th></tr>
+        <tr><td>Sold for</td><td class="r num" data-label="KSh">{{ recut.revenue|amount:0 }}</td></tr>
+        {% if recut.has_cost %}
+        <tr><td>Whole pieces used (cost)</td><td class="r num" data-label="KSh">{{ recut.cost|amount:0 }}</td></tr>
+        <tr><td><strong>{% if recut.profit < 0 %}Loss{% else %}Profit{% endif %}</strong></td>
+          <td class="r num {% if recut.profit < 0 %}neg{% endif %}" data-label="KSh"><strong>{{ recut.profit|amount:0 }}</strong></td></tr>
+        {% endif %}
+      </table>
+      {% else %}<div class="empty-sm">No recut sales in this period.</div>{% endif %}
+    </div>
+  </div>
+</section>
+
+{# ---- stock ---- #}
+<section class="sec">
+  <div class="two">
+    <div>
+      <h2>Slow stock <span class="note">no sale in 30+ days · as of today</span></h2>
+      <div class="panel">
+        {% if slow %}
+        <table class="stack">
+          <tr class="hdr"><th>Piece</th><th>Idle</th><th class="r">Stock</th><th class="r">Tied up (KSh)</th></tr>
+          {% for s in slow %}
+          <tr>
+            <td><a href="{% url 'stock_history' s.product.pk %}">{{ s.product }}</a></td>
+            <td data-label="Idle"><span class="pill {% if s.idle_days is None or s.idle_days >= 90 %}pill-red{% else %}pill-grey{% endif %}">{{ s.bucket }}</span></td>
+            <td class="r num" data-label="Stock">{{ s.product.stock_qty|floatformat:0 }}</td>
+            <td class="r num" data-label="Tied up">{% if s.cost_value is not None %}{{ s.cost_value|amount:0 }}{% else %}{{ s.value|amount:0 }}<span class="meta"> at price</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </table>
+        <div class="foot">Tied up = what the stock cost you (selling price where no cost is recorded).</div>
+        {% else %}<div class="empty-sm">Everything in stock has sold in the last 30 days.</div>{% endif %}
+      </div>
+    </div>
+    <div>
+      <h2>Days of stock left <span class="note">at the last 30 days' pace</span></h2>
+      <div class="panel">
+        {% if runway %}
+        <table class="stack">
+          <tr class="hdr"><th>Piece</th><th class="r">Sold (30 d)</th><th class="r">In stock</th><th class="r">Days left</th></tr>
+          {% for r in runway %}
+          <tr>
+            <td>{{ r.product }}</td>
+            <td class="r num" data-label="Sold 30d">{{ r.units|floatformat:0 }}</td>
+            <td class="r num" data-label="In stock">{{ r.stock|floatformat:0 }}</td>
+            <td class="r num" data-label="Days left"><span class="pill {% if r.low %}pill-red{% else %}pill-ok{% endif %}">{{ r.days_left|floatformat:0 }}</span></td>
+          </tr>
+          {% endfor %}
+        </table>
+        <div class="foot">Red: under {{ low_days }} days left — reorder now.</div>
+        {% else %}<div class="empty-sm">Nothing sold in the last 30 days, so there's no pace to measure yet.</div>{% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+
+{# ---- money owed ---- #}
+<section class="sec" id="owed">
+  <h2>Money owed <span class="note">unpaid sale balances · as of today</span></h2>
+  <div class="ages">
+    {% for b in owed.buckets %}
+    <div class="age {% if b.lo > 60 and b.total %}warn{% endif %}">
+      <div class="k">{{ b.label }}</div>
+      <div class="v">{{ b.total|money }}</div>
+      <div class="n">{{ b.count }} sale{{ b.count|pluralize }}</div>
+    </div>
+    {% endfor %}
+  </div>
+  {% if owed.count %}
+  <div class="panel">
+    <table class="stack">
+      <tr class="hdr"><th>Sale</th><th>Customer</th><th class="r">Age</th><th class="r">Owing (KSh)</th></tr>
+      {% for b in owed.buckets %}{% for o in b.sales %}
+      <tr>
+        <td><a href="{% url 'sale_detail' o.sale.pk %}" class="num">{{ o.sale.number }}</a></td>
+        <td data-label="Customer">{{ o.sale.customer_name|default:"Walk-in" }}</td>
+        <td class="r num" data-label="Age">{{ o.age }} d</td>
+        <td class="r num" data-label="Owing">{{ o.owing|amount }}</td>
+      </tr>
+      {% endfor %}{% endfor %}
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+{{ charts|json_script:"chart-data" }}
+{% endblock %}
+
+{% block js %}
+<script>
+// Ranking toggle: most profit / most revenue
+document.querySelectorAll('[data-rank]').forEach(function(btn){
+  btn.addEventListener('click', function(){
+    document.querySelectorAll('[data-rank]').forEach(function(b){ b.setAttribute('aria-pressed', b === btn); });
+    document.querySelectorAll('[data-ranking]').forEach(function(t){ t.hidden = t.dataset.ranking !== btn.dataset.rank; });
+  });
+});
+
+// Called when Chart.js arrives. It loads async, so a slow or unreachable CDN
+// never holds up the page; every number is also in the tables.
+function drawAnalyticsCharts(){
+  var data = JSON.parse(document.getElementById('chart-data').textContent);
+  var css = getComputedStyle(document.documentElement);
+  var green = css.getPropertyValue('--mark').trim() || '#0F9455';
+  var oxide = css.getPropertyValue('--oxide').trim() || '#C2551A';
+  var ink = css.getPropertyValue('--ink-soft').trim() || '#5B6670';
+  var rule = css.getPropertyValue('--rule').trim() || '#E3EAE6';
+  Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+  Chart.defaults.color = ink;
+
+  function compact(v){
+    var a = Math.abs(v), s = v < 0 ? '-' : '';
+    if (a >= 1e6) return s + (a / 1e6).toFixed(a >= 1e7 ? 0 : 1) + 'M';
+    if (a >= 1e3) return s + Math.round(a / 1e3) + 'k';
+    return v;
+  }
+  function full(v){ return 'KSh ' + Math.round(v).toLocaleString('en-KE'); }
+  function signColors(values){ return values.map(function(v){ return v < 0 ? oxide : green; }); }
+
+  var tr = document.getElementById('chTrend');
+  if (tr) new Chart(tr, {
+    type: 'bar',
+    data: { labels: data.trend.labels, datasets: [
+      { label: 'Revenue', data: data.trend.revenue, backgroundColor: '#B4E3C9', borderRadius: 3, maxBarThickness: 38 },
+      { label: 'Profit', data: data.trend.profit, backgroundColor: signColors(data.trend.profit), borderRadius: 3, maxBarThickness: 38 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, boxHeight: 12 } },
+                 tooltip: { callbacks: { label: function(c){ return c.dataset.label + ': ' + full(c.parsed.y); } } } },
+      scales: { x: { grid: { display: false }, ticks: { autoSkip: true, maxRotation: 0 } },
+                y: { grid: { color: rule }, border: { display: false }, ticks: { callback: compact, maxTicksLimit: 5 } } }
+    }
+  });
+
+  var ca = document.getElementById('chCats');
+  if (ca) new Chart(ca, {
+    type: 'bar',
+    data: { labels: data.categories.labels, datasets: [
+      { data: data.categories.profit, backgroundColor: signColors(data.categories.profit), borderRadius: 3, maxBarThickness: 26 }] },
+    options: {
+      indexAxis: 'y', responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: function(c){ return 'Profit: ' + full(c.parsed.x); } } } },
+      scales: { x: { grid: { color: rule }, border: { display: false }, ticks: { callback: compact, maxTicksLimit: 5 } },
+                y: { grid: { display: false } } }
+    }
+  });
+}
+</script>
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"
+        integrity="sha384-bs/nf9FbdNouRbMiFcrcZfLXYPKiPaGVGplVbv7dLGECccEXDW+S3zjqSKR5ZEaD"
+        crossorigin="anonymous" onload="drawAnalyticsCharts()"></script>
+{% endblock %}

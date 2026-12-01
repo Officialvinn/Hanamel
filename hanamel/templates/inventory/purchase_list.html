@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% load money %}
+{% block title %}Purchases — Hanamel{% endblock %}
+{% block content %}
+<div class="head">
+  <div><h1>Purchases</h1><p class="sub">Every buying trip: what it cost and what arrived.</p></div>
+  <a href="{% url 'purchase_create' %}" class="btn">Record purchase</a>
+</div>
+
+<div class="panel">
+  {% if purchases %}
+  <table class="stack">
+    <tr class="hdr"><th>Trip</th><th class="r">Pieces</th><th class="r">Board feet</th>
+        <th class="r">Landed cost (KSh)</th><th class="r">Per bd ft</th></tr>
+    {% for p in purchases %}
+    <tr>
+      <td><a href="{% url 'purchase_detail' p.pk %}" class="num">{{ p.number }}</a>
+        <div class="meta">{{ p.date|date:"j M Y" }}{% if p.reference %} · {{ p.reference }}{% endif %}</div></td>
+      <td class="r num" data-label="Pieces">{{ p.total_pieces|floatformat:"0g" }}</td>
+      <td class="r num" data-label="Board feet">{{ p.total_board_feet|floatformat:"0g" }}</td>
+      <td class="r num" data-label="Landed cost">{{ p.total_cost|amount:0 }}</td>
+      <td class="r num" data-label="Per bd ft"><strong>{{ p.cost_per_board_foot|amount }}</strong></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <div class="empty">
+    <p>No purchases recorded yet. Record your next trip here instead of the notebook: the charges,
+       the exchange rate and the pieces that arrived. The app works out the cost per board foot
+       and keeps your profit figures accurate.</p>
+    <a href="{% url 'purchase_create' %}" class="btn">Record the first purchase</a>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

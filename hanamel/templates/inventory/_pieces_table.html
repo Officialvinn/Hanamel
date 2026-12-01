@@ -1,0 +1,18 @@
+{% load money %}{# One ranking of stocked pieces. Expects rows, rank ("profit"/"revenue"), hide. #}
+<div class="panel" data-ranking="{{ rank }}"{% if hide %} hidden{% endif %}>
+  {% if rows %}
+  <table class="stack">
+    <tr class="hdr"><th>Piece</th><th class="r">Sold</th><th class="r">Revenue</th><th class="r">Profit</th><th class="r">Margin</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.product }}{% if r.recuts %}<div class="meta">incl. {{ r.recuts|floatformat:0 }} recut</div>{% endif %}
+        <div class="bar {% if rank == 'profit' and r.profit < 0 %}loss{% endif %}"><i style="width:{% if rank == 'profit' %}{{ r.profit_share }}{% else %}{{ r.share }}{% endif %}%"></i></div></td>
+      <td class="r num" data-label="Sold">{{ r.qty|floatformat:0 }}</td>
+      <td class="r num" data-label="Revenue">{{ r.revenue|amount:0 }}</td>
+      <td class="r num {% if r.profit < 0 %}neg{% endif %}" data-label="Profit">{% if r.profit is not None %}{{ r.profit|amount:0 }}{% else %}—{% endif %}</td>
+      <td class="r num" data-label="Margin">{% if r.margin is not None %}{{ r.margin }}%{% else %}—{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<div class="empty-sm">No sales of stocked pieces in this period.</div>{% endif %}
+</div>

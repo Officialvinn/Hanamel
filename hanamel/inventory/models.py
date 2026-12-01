@@ -75,6 +75,15 @@ class Product(models.Model):
         help_text="Rate per board foot, e.g. 280. Timber only.",
     )
 
+    # What the yard pays — the basis for profit. Timber: per board foot.
+    # Doors and finished products: per piece. Blank means "not known yet".
+    cost_per_board_foot = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="What the yard pays per board foot. Timber only.")
+    cost_price = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="What the yard pays per piece. Doors and finished products.")
+
     # Timber dimensions. UNITS: thickness & width in INCHES, length in FEET.
     species = models.CharField(max_length=60, blank=True)
     thickness = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True,
@@ -139,6 +148,22 @@ class Product(models.Model):
         if bf is None or self.rate_per_board_foot is None:
             return None
         return (bf * self.rate_per_board_foot).quantize(Decimal("0.01"))
+
+    def unit_cost(self):
+        """What one unit cost the yard, or None if no cost is recorded."""
+        if self.type in (self.FINISHED, self.DOOR):
+            return self.cost_price
+        bf = self.board_feet
+        if bf is None or self.cost_per_board_foot is None:
+            return None
+        return (bf * self.cost_per_board_foot).quantize(Decimal("0.01"))
+
+    def margin_pct(self):
+        """Gross margin on one unit at today's price and cost, e.g. 32.5."""
+        price, cost = self.unit_price(), self.unit_cost()
+        if not price or cost is None:
+            return None
+        return ((price - cost) / price * 100).quantize(Decimal("0.1"))
 
     @property
     def door_size(self):
@@ -233,6 +258,13 @@ class SaleItem(models.Model):
                                                null=True, blank=True)
     rate = models.DecimalField(max_digits=12, decimal_places=2)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
+    # what one sold piece cost the yard, frozen at sale time like `rate`.
+    # A recut costs its whole source piece: the offcut is part of the cost.
+    # Blank on sales recorded before costs were tracked.
+    unit_cost = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # the stocked piece a recut was cut from (recuts only)
+    source_product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True,
+                                       blank=True, related_name="recut_lines")
 
     def save(self, *args, **kwargs):
         if self.board_feet_per_piece:  # timber
@@ -359,6 +391,8 @@ class StockMovement(models.Model):
     note = models.CharField(max_length=140, blank=True)
     sale = models.ForeignKey(Sale, null=True, blank=True, related_name="movements",
                              on_delete=models.SET_NULL)
+    purchase = models.ForeignKey("Purchase", null=True, blank=True, related_name="movements",
+                                 on_delete=models.SET_NULL)
     user = models.ForeignKey("auth.User", null=True, blank=True,
                              on_delete=models.SET_NULL)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -535,3 +569,69 @@ class CustomOrderPayment(models.Model):
 
     def __str__(self):
         return f"{self.get_method_display()} {self.amount} on {self.order.number}"
+
+
+class Purchase(models.Model):
+    """One buying trip: what was paid (timber in USD plus expenses in KSh) and
+    which pieces arrived. Saving it adds the stock and works out the landed
+    cost per board foot. Locked once saved, like a sale."""
+    number = models.CharField(max_length=20, unique=True)
+    date = models.DateField(default=timezone.localdate)
+    reference = models.CharField(max_length=140, blank=True,
+                                 help_text="e.g. supplier or trip name")
+    exchange_rate = models.DecimalField(max_digits=10, decimal_places=4, default=Decimal("130"),
+                                        help_text="KSh per USD")
+    note = models.TextField(blank=True)
+    # results, frozen when the trip is saved
+    total_cost = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    total_pieces = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    total_board_feet = models.DecimalField(max_digits=12, decimal_places=3, default=0)
+    cost_per_board_foot = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    created_by = models.ForeignKey("auth.User", null=True, blank=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-date", "-created_at"]
+
+    def __str__(self):
+        return self.number
+
+
+class PurchaseCharge(models.Model):
+    """A cost of the trip: a timber lot in USD, or clearing, truck, etc."""
+    USD = "USD"
+    KES = "KES"
+    CURRENCY_CHOICES = [(KES, "KSh"), (USD, "USD")]
+
+    purchase = models.ForeignKey(Purchase, related_name="charges", on_delete=models.CASCADE)
+    description = models.CharField(max_length=140)
+    currency = models.CharField(max_length=3, choices=CURRENCY_CHOICES, default=KES)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    amount_kes = models.DecimalField(max_digits=14, decimal_places=2,
+                                     help_text="Amount in KSh at the trip's exchange rate")
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.description}: {self.currency} {self.amount}"
+
+
+class PurchaseItem(models.Model):
+    """Pieces of one size that arrived on the trip."""
+    purchase = models.ForeignKey(Purchase, related_name="items", on_delete=models.CASCADE)
+    product = models.ForeignKey(Product, related_name="purchase_items", on_delete=models.PROTECT)
+    qty = models.DecimalField(max_digits=10, decimal_places=2)
+    board_feet = models.DecimalField(max_digits=12, decimal_places=3,
+                                     help_text="Total board feet for this line")
+    cost_before = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True,
+                                      help_text="Cost per board foot before this trip")
+    cost_after = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True,
+                                     help_text="Cost per board foot after this trip")
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.qty:g} x {self.product}"
+

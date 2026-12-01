@@ -12,6 +12,7 @@ from django.db.models import Count, F, Q, Sum
 from django.db.models.functions import TruncMonth
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
@@ -19,7 +20,9 @@ from django.views.decorators.http import require_POST
 from .models import (DOOR_STANDARD_SIZES, DOOR_STANDARD_THICKNESSES,
                      BusinessProfile, CustomOrder, CustomOrderItem,
                      CustomOrderPayment, MpesaTransaction, Payment, Product,
-                     RecutLoss, Sale, SaleItem, StockMovement)
+                     Purchase, PurchaseCharge, RecutLoss, Sale, SaleItem,
+                     StockMovement)
+from . import analytics, purchasing
 from .mpesa import normalise_ref, parse_confirmation
 from .templatetags.money import CURRENCY
 
@@ -38,22 +41,71 @@ def _next_sale_number():
 
 @login_required
 def dashboard(request):
-    today = timezone.now().date()
-    week_ago = timezone.now() - timedelta(days=7)
+    """Home: the day's jobs as big buttons, today's takings, and only the
+    things that need someone to act — not a list of every empty size."""
+    now = timezone.localtime()
+    today = now.date()
+    day_lo, day_hi = analytics.bounds(today, today)
+    week_lo, _ = analytics.bounds(today - timedelta(days=today.weekday()), today)
 
-    todays = Sale.objects.filter(date__date=today)
-    week = Sale.objects.filter(date__gte=week_ago)
+    todays = Sale.objects.filter(date__gte=day_lo, date__lt=day_hi)
+    week = Sale.objects.filter(date__gte=week_lo, date__lt=day_hi)
 
-    low_stock = (Product.objects.filter(is_active=True,
-                                        stock_qty__lte=F("low_stock_threshold"))
-                 .order_by("stock_qty"))
+    attention = []
+    # running low: only sizes the yard actually stocks or sells — an empty size
+    # nobody has bought in two months isn't news
+    sold_recently = set(StockMovement.objects.filter(
+        reason=StockMovement.SALE, sale__date__gte=now - timedelta(days=60))
+        .values_list("product", flat=True))
+    runway = {r["product"].pk: r for r in analytics.stock_runway(today, limit=50)}
+    low = [p for p in Product.objects.filter(is_active=True, stock_qty__lte=F("low_stock_threshold"))
+           .order_by("stock_qty") if p.stock_qty > 0 or p.pk in sold_recently]
+    for p in low[:5]:
+        r = runway.get(p.pk)
+        if p.stock_qty <= 0:
+            text = f"{p}: out of stock"
+        else:
+            text = f"{p}: {p.stock_qty.normalize():f} left"
+            # only worth saying when it's soon
+            if r and r["days_left"] is not None and r["days_left"] < 14:
+                days = max(int(r["days_left"]), 1)
+                text += f" — about {days} day{'s' if days != 1 else ''} at the current pace"
+        attention.append({"tone": "bad" if p.stock_qty <= 0 else "warn", "text": text,
+                          "url": reverse("stock_history", args=[p.pk])})
+    if len(low) > 5:
+        attention.append({"tone": "warn", "text": f"{len(low) - 5} more sizes running low",
+                          "url": reverse("product_list")})
+
+    for o in (CustomOrder.objects.filter(status__in=CustomOrder.OPEN_STATUSES)
+              .filter(Q(status=CustomOrder.READY) | Q(target_date__lte=today + timedelta(days=2)))
+              .order_by("target_date")[:5]):
+        if o.status == CustomOrder.READY:
+            text = f"{o.number} for {o.customer_name} is ready — call them to collect"
+        elif o.target_date < today:
+            text = f"{o.number} for {o.customer_name} was due {o.target_date.day} {o.target_date:%b}"
+        else:
+            due = "today" if o.target_date == today else f"{o.target_date.day} {o.target_date:%b}"
+            text = f"{o.number} for {o.customer_name} is due {due}"
+        attention.append({"tone": "warn" if o.status == CustomOrder.READY else "bad",
+                          "text": text, "url": reverse("order_detail", args=[o.pk])})
+
+    owed = analytics.outstanding(today)
+    if owed["total"] >= 1:
+        attention.append({"tone": "info",
+                          "text": f"Customers owe {owed['total']:,.0f} KSh across {owed['count']} "
+                                  f"sale{'s' if owed['count'] != 1 else ''}",
+                          "url": reverse("analytics") + "#owed"})
 
     return render(request, "inventory/dashboard.html", {
+        "greeting": "Good morning" if now.hour < 12 else "Good afternoon" if now.hour < 17 else "Good evening",
+        "today": today,
         "todays_count": todays.count(),
         "todays_total": todays.aggregate(t=Sum("total"))["t"] or Decimal("0"),
         "week_total": week.aggregate(t=Sum("total"))["t"] or Decimal("0"),
-        "low_stock": low_stock,
-        "recent_sales": Sale.objects.order_by("-date")[:8],
+        "attention": attention,
+        "recent_sales": Sale.objects.order_by("-date")[:5],
+        "doors_in_stock": Product.objects.filter(type=Product.DOOR, is_active=True,
+                                                 stock_qty__gt=0).count(),
         "page": "dash",
     })
 
@@ -163,6 +215,163 @@ def recut_losses(request):
 
 
 @login_required
+def purchase_list(request):
+    return render(request, "inventory/purchase_list.html", {
+        "purchases": Purchase.objects.all(), "page": "stock"})
+
+
+@login_required
+def purchase_detail(request, pk):
+    purchase = get_object_or_404(Purchase.objects.prefetch_related("charges", "items__product"), pk=pk)
+    return render(request, "inventory/purchase_detail.html", {"purchase": purchase, "page": "stock"})
+
+
+def _purchase_form_context(form, timber):
+    """Rows to show on the form: what was posted (after an error) or blanks."""
+    if form:
+        charges = list(zip(form.getlist("charge_desc"), form.getlist("charge_currency"),
+                           form.getlist("charge_amount")))
+        items = list(zip(form.getlist("item_product"), form.getlist("item_qty")))
+    else:
+        charges = [("", PurchaseCharge.USD, ""), ("", PurchaseCharge.KES, ""),
+                   ("", PurchaseCharge.KES, "")]
+        items = [("", ""), ("", "")]
+    return {
+        "charges": charges or [("", PurchaseCharge.KES, "")],
+        "items": items or [("", "")],
+        "timber_groups": _timber_groups(timber),
+        "catalog_json": json.dumps({p.pk: {"bf": float(p.board_feet or 0),
+                                           "rate": float(p.rate_per_board_foot or 0),
+                                           "cost": float(p.cost_per_board_foot)
+                                           if p.cost_per_board_foot is not None else None,
+                                           "stock": float(p.stock_qty)} for p in timber}),
+        "currencies": PurchaseCharge.CURRENCY_CHOICES,
+    }
+
+
+@login_required
+def purchase_create(request):
+    """Record a buying trip: charges in USD/KSh and the pieces that arrived.
+    Saving adds the stock and sets each size's cost per board foot."""
+    timber = list(Product.objects.filter(type=Product.TIMBER, is_active=True)
+                  .order_by("species", "-width", "-thickness", "-length"))
+    by_id = {str(p.pk): p for p in timber}
+    form = request.POST if request.method == "POST" else None
+
+    if form:
+        errors = []
+
+        def number(raw, label, positive=True):
+            raw = (raw or "").strip().replace(",", "")
+            try:
+                value = Decimal(raw)
+            except (InvalidOperation, ValueError):
+                errors.append(f"{label}: '{raw}' isn't a number.")
+                return None
+            if positive and value <= 0:
+                errors.append(f"{label} must be more than zero.")
+                return None
+            return value
+
+        try:
+            when = datetime.strptime(form.get("date", ""), "%Y-%m-%d").date()
+        except ValueError:
+            errors.append("Pick the date the timber arrived.")
+            when = None
+        rate = number(form.get("exchange_rate"), "Exchange rate")
+
+        charges = []
+        for desc, cur, amt in zip(form.getlist("charge_desc"), form.getlist("charge_currency"),
+                                  form.getlist("charge_amount")):
+            desc, amt = desc.strip(), amt.strip()
+            if not desc and not amt:
+                continue
+            if not desc:
+                errors.append(f"A charge of {amt} needs a description.")
+                continue
+            value = number(amt, desc)
+            if value is not None:
+                charges.append((desc, cur if cur in dict(PurchaseCharge.CURRENCY_CHOICES)
+                                else PurchaseCharge.KES, value))
+
+        items = []
+        for pid, qty in zip(form.getlist("item_product"), form.getlist("item_qty")):
+            if not pid and not qty.strip():
+                continue
+            product = by_id.get(pid)
+            if product is None:
+                errors.append("Pick a size for every line of pieces received.")
+                continue
+            value = number(qty, f"Pieces of {product}")
+            if value is not None:
+                items.append((product, value))
+
+        if not charges:
+            errors.append("Add at least one charge — what the timber cost.")
+        if not items:
+            errors.append("Add the pieces that arrived.")
+
+        if not errors:
+            purchase = purchasing.record_purchase(
+                date=when, reference=form.get("reference", "").strip()[:140], rate=rate,
+                note=form.get("note", "").strip(), charges=charges, items=items,
+                update_costs=form.get("update_costs") == "on", user=request.user)
+            messages.success(
+                request, f"Recorded {purchase.number}: {purchase.total_pieces:g} pieces at "
+                         f"KSh {purchase.cost_per_board_foot:,.2f} per board foot.")
+            return redirect("purchase_detail", pk=purchase.pk)
+        for e in errors:
+            messages.error(request, e)
+
+    return render(request, "inventory/purchase_form.html", {
+        **_purchase_form_context(form, timber), "form": form or {}, "page": "stock",
+        "date_value": (form or {}).get("date") or timezone.localdate().isoformat()})
+
+
+@login_required
+def costs(request):
+    """What the yard pays: per board foot for timber, per piece for doors and
+    finished products. Blank means "not known" and is left out of profit."""
+    products = list(Product.objects.filter(is_active=True)
+                    .order_by("type", "species", "-width", "-thickness", "-length"))
+    if request.method == "POST":
+        changed, errors = [], []
+        for p in products:
+            key = f"cost_{p.pk}"
+            if key not in request.POST:
+                continue
+            raw = request.POST[key].strip().replace(",", "")
+            if raw == "":
+                value = None
+            else:
+                try:
+                    value = Decimal(raw).quantize(Decimal("0.01"))
+                except (InvalidOperation, ValueError):
+                    errors.append(f"{p} — '{raw}' isn't a number.")
+                    continue
+                if value < 0:
+                    errors.append(f"{p} — a cost can't be negative.")
+                    continue
+            field = "cost_per_board_foot" if p.type == Product.TIMBER else "cost_price"
+            if getattr(p, field) != value:
+                setattr(p, field, value)
+                changed.append(p)
+        if errors:
+            for e in errors:
+                messages.error(request, e)
+        else:
+            Product.objects.bulk_update(changed, ["cost_per_board_foot", "cost_price"])
+            messages.success(request, f"Saved {len(changed)} cost{'s' if len(changed) != 1 else ''}."
+                             if changed else "No costs changed.")
+            return redirect("costs")
+    return render(request, "inventory/costs.html", {
+        "timber_groups": _timber_groups(products),
+        "doors": _doors(products),
+        "finished": [p for p in products if p.type == Product.FINISHED],
+        "page": "stock"})
+
+
+@login_required
 def door_list(request):
     doors = _doors(Product.objects.filter(type=Product.DOOR, is_active=True))
     return render(request, "inventory/door_list.html", {
@@ -179,6 +388,7 @@ def _door_initial(door):
     return {"name": door.name, "species": door.species,
             "height": door.door_height, "width": door.door_width,
             "thickness": door.door_thickness or "", "price": f"{door.price.normalize():f}",
+            "cost_price": f"{door.cost_price.normalize():f}" if door.cost_price is not None else "",
             "low_stock_threshold": f"{door.low_stock_threshold.normalize():f}"}
 
 
@@ -248,6 +458,7 @@ def door_form(request, pk=None):
             width = whole("width", "Width")
         thickness = whole("thickness", "Thickness", required=False)
         price = whole("price", "Price")
+        cost = whole("cost_price", "Cost", required=False)
         threshold = whole("low_stock_threshold", "Low-stock alert", required=False)
         opening = whole("opening_stock", "Opening stock", required=False) if not door else None
 
@@ -273,6 +484,7 @@ def door_form(request, pk=None):
                 door.door_height, door.door_width = int(height), int(width)
                 door.door_thickness = int(thickness) if thickness else None
                 door.price = price
+                door.cost_price = cost
                 if threshold is not None:
                     door.low_stock_threshold = threshold
                 elif door.pk is None:
@@ -471,6 +683,7 @@ def sale_create(request):
                         qty=qty,
                         board_feet_per_piece=prod.board_feet if is_timber else None,
                         rate=prod.rate_per_board_foot if is_timber else prod.price,
+                        unit_cost=prod.unit_cost(),
                     )
                     prod.stock_qty = prod.stock_qty - qty
                     prod.save(update_fields=["stock_qty"])
@@ -480,6 +693,7 @@ def sale_create(request):
                         user=request.user if request.user.is_authenticated else None)
 
                 # custom cuts: one-off lines, board-foot priced, no stock touched
+                costs = analytics.species_costs()
                 for sp, w, t, l, q, rate in custom_lines:
                     # whole board feet only — the company doesn't charge for cents
                     board_feet = ((w * t * l) / Decimal("12")).to_integral_value(rounding=ROUND_FLOOR)
@@ -490,6 +704,8 @@ def sale_create(request):
                         qty=q,
                         board_feet_per_piece=board_feet,
                         rate=rate,
+                        unit_cost=(board_feet * costs[sp]).quantize(Decimal("0.01"))
+                                  if sp in costs else None,
                     )
 
                 # recuts: priced at the smaller size actually sold, but the
@@ -507,6 +723,8 @@ def sale_create(request):
                         qty=qty,
                         board_feet_per_piece=board_feet,
                         rate=src.rate_per_board_foot,
+                        source_product=src,
+                        unit_cost=src.unit_cost(),     # the whole piece was used up
                     )
                     src.stock_qty = src.stock_qty - qty
                     src.save(update_fields=["stock_qty"])
@@ -617,6 +835,71 @@ def invoice_pack(request, year, month):
     return render(request, "inventory/invoice_pack.html", {
         "sales": sales, "biz": BusinessProfile.get(),
         "label": start.strftime("%B %Y"), "page": "reports"})
+
+
+ANALYTICS_PRESETS = [30, 90, 365]
+
+
+def _analytics_range(request, today):
+    """(start, end, all_time, error). No dates (or ?range=all) means all
+    time: from the first sale to today. Bad or reversed dates fall back to it."""
+    first = analytics.first_sale_date() or today
+    all_time = (min(first, today), today, True, None)
+    raw_start, raw_end = request.GET.get("start", ""), request.GET.get("end", "")
+    if request.GET.get("range") == "all" or (not raw_start and not raw_end):
+        return all_time
+    try:
+        start = datetime.strptime(raw_start, "%Y-%m-%d").date()
+        end = datetime.strptime(raw_end, "%Y-%m-%d").date() if raw_end else today
+    except ValueError:
+        return (*all_time[:3], "Those dates weren't valid — showing all time.")
+    if start > end:
+        return (*all_time[:3], "The start date is after the end date — showing all time.")
+    if (end - start).days > 3 * 366:
+        start = end - timedelta(days=3 * 366)
+    return start, end, False, None
+
+
+@login_required
+def analytics_view(request):
+    """Profit first: headline figures, what stands out, profit over time, the
+    pieces that earn and lose, recuts, stock and money owed. Range panels
+    follow the filter; stock and debts are always as of today."""
+    today = timezone.localdate()
+    start, end, all_time, problem = _analytics_range(request, today)
+    if problem:
+        messages.error(request, problem)
+
+    rev = analytics.revenue(start, end)
+    prof = analytics.profit(start, end)
+    recuts = analytics.recut_losses(start, end)
+    slow = analytics.slow_movers(today)
+    stock = analytics.stock_value()
+    owed = analytics.outstanding(today)
+    days = (end - start).days + 1
+
+    # weeks read better for short ranges, months for long ones
+    weekly = days <= 120
+    trend = prof["weeks"] if weekly else prof["months"]
+    label = (lambda d: f"{d.day} {d:%b}") if weekly else (lambda d: f"{d:%b %Y}")
+    charts = {
+        "trend": {"labels": [label(t["period"]) for t in trend],
+                  "revenue": [float(t["revenue"]) for t in trend],
+                  "cost": [float(t["cost"]) if t["has_cost"] else None for t in trend],
+                  "profit": [float(t["profit"]) if t["has_cost"] else None for t in trend]},
+        "categories": {"labels": [c["label"] for c in prof["categories"] if c["has_cost"]],
+                       "profit": [float(c["profit"]) for c in prof["categories"] if c["has_cost"]]},
+    }
+    return render(request, "inventory/analytics.html", {
+        "page": "analytics", "start": start, "end": end, "days": days, "today": today,
+        "all_time": all_time, "compare": not all_time, "weekly": weekly,
+        "presets": [{"days": n, "start": today - timedelta(days=n - 1),
+                     "on": not all_time and end == today and days == n} for n in ANALYTICS_PRESETS],
+        "revenue": rev, "profit": prof, "recuts": recuts, "slow": slow, "stock_value": stock,
+        "runway": analytics.stock_runway(today), "low_days": analytics.LOW_DAYS, "owed": owed,
+        "takeaways": analytics.takeaways(prof, slow, stock, owed), "charts": charts,
+        "recut": next((c for c in prof["categories"] if c["key"] == "recut"), None),
+    })
 
 
 @login_required

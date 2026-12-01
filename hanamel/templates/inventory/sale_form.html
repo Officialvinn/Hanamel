@@ -60,13 +60,18 @@ h2.species::after{content:"";flex:1;height:1px;background:var(--rule)}
 @media (max-width:860px){
   .builder{grid-template-columns:1fr}
   /* what you've picked belongs above the picker, not buried under it */
-  .cart{order:-1;position:sticky;top:0;z-index:15;border-bottom:none}
+  /* sticks just below the sticky top bar (62px, 56px on phones) */
+  .cart{order:-1;position:sticky;top:calc(62px + env(safe-area-inset-top));z-index:15;border-bottom:none}
   /* keep the total and the confirm button in reach while picking items */
   .settle{position:fixed;left:0;right:0;bottom:0;z-index:20;background:var(--card);
-    border-top:1px solid var(--rule);box-shadow:0 -6px 20px rgba(0,0,0,.09)}
+    border-top:1px solid var(--rule);box-shadow:0 -6px 20px rgba(0,0,0,.09);
+    padding-bottom:env(safe-area-inset-bottom)}
   .cart-body{max-height:none}
   #saleform{padding-bottom:calc(132px + env(safe-area-inset-bottom))}
   .cutgrid{grid-template-columns:1fr 1fr}
+}
+@media (max-width:640px){
+  .cart{top:calc(56px + env(safe-area-inset-top))}
 }
 {% endblock %}
 

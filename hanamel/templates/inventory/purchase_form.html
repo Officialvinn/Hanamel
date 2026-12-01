@@ -1,0 +1,216 @@
+{% extends "base.html" %}
+{% block title %}Record purchase — Hanamel{% endblock %}
+{% block css %}
+.formwrap{max-width:820px}
+.row3{display:grid;grid-template-columns:160px 1fr 150px;gap:14px}
+.opt{text-transform:none;letter-spacing:0}
+.block{margin:24px 0 8px}
+.block h2{margin:0 0 4px}
+.block p{margin:0 0 12px;color:var(--ink-soft);font-size:.86rem}
+.line{display:grid;gap:8px 10px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--rule)}
+.line:last-child{border-bottom:none}
+.charge{grid-template-columns:1fr 92px 150px 130px 36px;grid-template-areas:"desc cur amt kes x"}
+.item{grid-template-columns:1fr 110px 150px 36px;grid-template-areas:"size qty bf x"}
+.line input,.line select{padding:9px 10px}
+.line .amt input,.line .qty input{text-align:right;font-family:var(--mono)}
+.desc{grid-area:desc}.cur{grid-area:cur}.amt{grid-area:amt}.kes{grid-area:kes}.x{grid-area:x}
+.size{grid-area:size}.qty{grid-area:qty}.bf{grid-area:bf}
+.kes,.bf{font-family:var(--mono);font-size:.8rem;color:var(--ink-soft);text-align:right}
+.x button{background:none;border:none;color:var(--ink-soft);font-size:1.3rem;cursor:pointer;
+  width:36px;height:36px;line-height:1}
+.x button:hover{color:var(--oxide)}
+.addrow{margin-top:10px}
+.summary{margin-top:24px;padding:18px 20px}
+.summary .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 20px}
+.summary .k{font-family:var(--mono);font-size:.66rem;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-soft)}
+.summary .v{font-family:var(--mono);font-size:1.15rem;font-weight:600;margin-top:4px}
+.summary .v.big{font-size:1.45rem;color:var(--mark-deep)}
+.summary .v.neg{color:var(--oxide)}
+.check{display:flex;gap:10px;align-items:flex-start;font-size:.9rem;margin:18px 0 0;line-height:1.5;
+  font-family:var(--sans);text-transform:none;letter-spacing:0;font-weight:400;color:var(--ink)}
+.check input{width:auto;margin-top:4px}
+textarea{font-family:var(--sans);font-size:1rem;padding:11px 12px;border:1px solid var(--rule);
+  border-radius:var(--r);width:100%;min-height:64px;resize:vertical}
+@media (max-width:640px){
+  .row3{grid-template-columns:1fr 1fr}
+  .row3 .field:nth-child(2){grid-column:1/-1;grid-row:1}
+  .charge{grid-template-columns:84px 1fr 36px;grid-template-areas:"desc desc x" "cur amt amt" "kes kes kes"}
+  .item{grid-template-columns:1fr 96px 36px;grid-template-areas:"size size x" "bf qty qty"}
+  .kes,.bf{text-align:left}
+  .summary .grid{grid-template-columns:1fr 1fr}
+  .summary{padding:16px}
+  .summary .v{font-size:.98rem}
+  .summary .v.big{font-size:1.15rem}
+}
+{% endblock %}
+
+{% block content %}
+<h1>Record a purchase</h1>
+<p class="sub">One buying trip: what you paid and what arrived. Saving adds the pieces to stock
+  and works out what the timber cost per board foot, all expenses included.</p>
+
+<form method="post" class="formwrap" id="pform">
+  {% csrf_token %}
+  <div class="row3">
+    <div class="field"><label for="pd">Arrived on</label>
+      <input type="date" id="pd" name="date" value="{{ date_value }}" required></div>
+    <div class="field"><label for="pr">Trip <span class="opt">(optional)</span></label>
+      <input type="text" id="pr" name="reference" value="{{ form.reference|default:'' }}" placeholder="e.g. Kampala, October"></div>
+    <div class="field"><label for="px">KSh per USD</label>
+      <input type="number" id="px" name="exchange_rate" step="0.0001" min="0" required
+             value="{{ form.exchange_rate|default:'130' }}"></div>
+  </div>
+
+  <div class="block">
+    <h2>What you paid</h2>
+    <p>Timber lots (usually in USD) and every expense: clearing, truck, driver, paperwork, loading, offloading.</p>
+  </div>
+  <div class="panel" id="charges">
+    {% for desc, cur, amt in charges %}
+    <div class="line charge">
+      <div class="desc"><input type="text" name="charge_desc" value="{{ desc }}" list="charge-names"
+             placeholder="e.g. Timber, Clearing" aria-label="What it was for"></div>
+      <div class="cur"><select name="charge_currency" aria-label="Currency">
+        {% for val, lab in currencies %}<option value="{{ val }}" {% if val == cur %}selected{% endif %}>{{ lab }}</option>{% endfor %}
+      </select></div>
+      <div class="amt"><input type="text" inputmode="decimal" name="charge_amount" value="{{ amt }}"
+             placeholder="Amount" aria-label="Amount"></div>
+      <div class="kes" data-kes></div>
+      <div class="x"><button type="button" aria-label="Remove this charge" data-remove>&times;</button></div>
+    </div>
+    {% endfor %}
+  </div>
+  <datalist id="charge-names">
+    <option value="Timber"><option value="Clearing"><option value="Truck"><option value="Driver">
+    <option value="Paperwork"><option value="Loading"><option value="Offloading"><option value="Transport">
+  </datalist>
+  <button type="button" class="btn btn-ghost addrow" data-add="charges">+ Add charge</button>
+
+  <div class="block">
+    <h2>What arrived</h2>
+    <p>Pieces of each size, counted at the yard. They're added to stock when you save.</p>
+  </div>
+  <div class="panel" id="items">
+    {% for pid, qty in items %}
+    <div class="line item">
+      <div class="size"><select name="item_product" aria-label="Size">
+        <option value="">Choose size…</option>
+        {% for g in timber_groups %}<optgroup label="{{ g.species }}">
+          {% for p in g.items %}<option value="{{ p.pk }}" {% if pid == p.pk|stringformat:'s' %}selected{% endif %}>{{ p.width_display }}×{{ p.thickness_display }}×{{ p.length_display }} · {{ p.board_feet }} bd ft</option>{% endfor %}
+        </optgroup>{% endfor %}
+      </select></div>
+      <div class="qty"><input type="text" inputmode="numeric" name="item_qty" value="{{ qty }}"
+             placeholder="Pieces" aria-label="Pieces"></div>
+      <div class="bf" data-bf></div>
+      <div class="x"><button type="button" aria-label="Remove this size" data-remove>&times;</button></div>
+    </div>
+    {% endfor %}
+  </div>
+  <button type="button" class="btn btn-ghost addrow" data-add="items">+ Add size</button>
+
+  <div class="panel summary" aria-live="polite">
+    <div class="grid">
+      <div><div class="k">Landed cost</div><div class="v" id="sTotal">KSh 0</div></div>
+      <div><div class="k">Pieces · board feet</div><div class="v" id="sPieces">0 · 0</div></div>
+      <div><div class="k">Cost per board foot</div><div class="v big" id="sPerBf">—</div></div>
+      <div><div class="k">Average cost per piece</div><div class="v" id="sPerPc">—</div></div>
+      <div><div class="k">Selling value</div><div class="v" id="sValue">—</div></div>
+      <div><div class="k">Margin at selling price</div><div class="v" id="sMargin">—</div></div>
+    </div>
+  </div>
+
+  <label class="check"><input type="checkbox" name="update_costs"
+    {% if not form or form.update_costs %}checked{% endif %}>
+    <span>Update the cost of these sizes. Each becomes the average of what's already in stock and
+      this trip, so older pieces keep their old cost.</span></label>
+
+  <div class="field" style="margin-top:18px">
+    <label for="pn">Notes <span class="opt">(optional)</span></label>
+    <textarea id="pn" name="note" placeholder="e.g. 17 pieces left over from the previous trip">{{ form.note|default:'' }}</textarea>
+  </div>
+
+  <div style="margin-top:20px;display:flex;gap:10px;flex-wrap:wrap">
+    <a href="{% url 'purchase_list' %}" class="btn btn-ghost">Cancel</a>
+    <button type="submit" class="btn" id="psave">Save purchase and add stock</button>
+  </div>
+</form>
+{% endblock %}
+
+{% block js %}
+<script>
+(function(){
+  var CAT = {{ catalog_json|safe }};
+  var form = document.getElementById('pform');
+  var rateEl = document.getElementById('px');
+
+  function num(v){ v = String(v || '').replace(/,/g, ''); var n = parseFloat(v); return isFinite(n) ? n : 0; }
+  function ksh(n, dp){ return 'KSh ' + n.toLocaleString('en-KE', {minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0}); }
+  function fmt(n, dp){ return n.toLocaleString('en-KE', {maximumFractionDigits: dp === undefined ? 0 : dp}); }
+
+  function recalc(){
+    var rate = num(rateEl.value), total = 0, pieces = 0, bf = 0, value = 0;
+    document.querySelectorAll('#charges .line').forEach(function(l){
+      var amt = num(l.querySelector('[name=charge_amount]').value);
+      var usd = l.querySelector('[name=charge_currency]').value === 'USD';
+      var kes = usd ? amt * rate : amt;
+      total += kes;
+      l.querySelector('[data-kes]').textContent = amt ? (usd ? '= ' : '') + ksh(kes) : '';
+    });
+    document.querySelectorAll('#items .line').forEach(function(l){
+      var p = CAT[l.querySelector('[name=item_product]').value], q = num(l.querySelector('[name=item_qty]').value);
+      var lineBf = p ? q * p.bf : 0;
+      bf += lineBf; pieces += p ? q : 0; value += p ? lineBf * p.rate : 0;
+      l.querySelector('[data-bf]').textContent = p && q ? fmt(lineBf, 1) + ' bd ft' : '';
+    });
+    var perBf = bf ? total / bf : 0;
+    document.getElementById('sTotal').textContent = ksh(total);
+    document.getElementById('sPieces').textContent = fmt(pieces) + ' · ' + fmt(bf, 1);
+    document.getElementById('sPerBf').textContent = bf && total ? ksh(perBf, 2) : '—';
+    document.getElementById('sPerPc').textContent = pieces && total ? ksh(total / pieces) : '—';
+    document.getElementById('sValue').textContent = value ? ksh(value) : '—';
+    var m = document.getElementById('sMargin');
+    if (value && total) {
+      var pct = (value - total) / value * 100;
+      m.textContent = pct.toFixed(1) + '%'; m.classList.toggle('neg', pct < 0);
+    } else { m.textContent = '—'; m.classList.remove('neg'); }
+    return {pieces: pieces, perBf: perBf};
+  }
+
+  function wire(line){
+    line.querySelectorAll('input,select').forEach(function(el){
+      el.addEventListener('input', recalc); el.addEventListener('change', recalc);
+    });
+    line.querySelector('[data-remove]').addEventListener('click', function(){
+      var box = line.parentNode;
+      if (box.querySelectorAll('.line').length > 1) line.remove();
+      else line.querySelectorAll('input').forEach(function(i){ i.value = ''; });
+      recalc();
+    });
+  }
+  document.querySelectorAll('.line').forEach(wire);
+
+  document.querySelectorAll('[data-add]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var box = document.getElementById(btn.dataset.add);
+      var copy = box.querySelector('.line').cloneNode(true);
+      copy.querySelectorAll('input').forEach(function(i){ i.value = ''; });
+      copy.querySelectorAll('select').forEach(function(s){
+        s.selectedIndex = s.name === 'charge_currency' ? [].findIndex.call(s.options, function(o){ return o.value === 'KES'; }) : 0;
+      });
+      box.appendChild(copy); wire(copy); recalc();
+      copy.querySelector('input,select').focus();
+    });
+  });
+  rateEl.addEventListener('input', recalc);
+
+  form.addEventListener('submit', function(e){
+    var s = recalc();
+    var msg = 'Add ' + fmt(s.pieces) + ' pieces to stock' +
+              (s.perBf ? ' at ' + ksh(s.perBf, 2) + ' per board foot' : '') +
+              '?\n\nA saved purchase can\'t be edited.';
+    if (!window.confirm(msg)) e.preventDefault();
+  });
+  recalc();
+})();
+</script>
+{% endblock %}
